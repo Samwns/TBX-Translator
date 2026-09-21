@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use regex::Regex;
 use tokio::time::sleep;
-use walkdir::WalkDir;
 
 use crate::api;
 use crate::ui::UiMsg;
@@ -282,8 +281,6 @@ pub async fn extract_texts(
     let batch_size = 64usize;
     let mut processed = 0usize;
 
-    // File writers
-    let mut writers: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
     let client = reqwest::Client::new();
     let mut src_code = api::get_lang_code(source_lang);
@@ -415,7 +412,7 @@ pub async fn extract_texts(
             // funciona mesmo com scripts dentro de .rpa.
             for (id, _orig, trad) in entries {
                 content.push_str(&format!("translate {} {}:\n", language_id, id));
-                content.push_str(&format!("    _ \"{}\"\n\n", escape_renpy(trad)));
+                content.push_str(&format!("    \"{}\"\n\n", escape_renpy(trad)));
             }
         }
 
@@ -435,7 +432,7 @@ pub async fn extract_texts(
     // preference. The generated overlay gives games without a language menu a
     // safe selector and lists every language already known by Ren'Py.
     let boot_script = game_dir.join("tbx_boot.rpy");
-    let language_label_name = api::get_lang_name(api::get_lang_code(target_lang));
+    let _language_label_name = api::get_lang_name(api::get_lang_code(target_lang));
     
     let _ = tx.send(UiMsg::Log(
         "[Ren'Py] Instalando Mod Universal de Idiomas (Força Bruta)...".to_string(),
