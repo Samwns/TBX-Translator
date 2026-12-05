@@ -55,5 +55,7 @@
   "verificacao_automatica": "يتم فحص التحديثات والأخبار تلقائيًا عند الإطلاق.",
   "voltar": "العودة",
   "changelog_vazio": "لا يحتوي هذا الإصدار على وصف للتغييرات.",
-  "efeitos_sonoros": "تمكين أصوات الواجهة والإشعارات"
+  "efeitos_sonoros": "تمكين أصوات الواجهة والإشعارات",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

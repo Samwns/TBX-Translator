@@ -55,5 +55,7 @@
   "verificacao_automatica": "Các bản cập nhật và tin tức được tự động kiểm tra khi khởi chạy.",
   "voltar": "Trở lại",
   "changelog_vazio": "Phiên bản này không có mô tả về những thay đổi.",
-  "efeitos_sonoros": "Bật âm thanh giao diện và thông báo"
+  "efeitos_sonoros": "Bật âm thanh giao diện và thông báo",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

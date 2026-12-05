@@ -55,5 +55,7 @@
   "verificacao_automatica": "Awtomatikong sinusuri ang mga update at balita sa paglulunsad.",
   "voltar": "Bumalik",
   "changelog_vazio": "Ang bersyon na ito ay walang paglalarawan ng mga pagbabago.",
-  "efeitos_sonoros": "Paganahin ang mga tunog ng interface at mga notification"
+  "efeitos_sonoros": "Paganahin ang mga tunog ng interface at mga notification",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

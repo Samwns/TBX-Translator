@@ -1,0 +1,48 @@
+// TBX Translator (OFS) - dados do processo e inicio de processos soltos (Linux).
+// A variante do Windows fica em sistema_windows.ofs (o ofscc escolhe pelo alvo).
+//
+//   sistema.e_windows()                  // false aqui
+//   sistema.pid()                        // id deste processo
+//   sistema.exe()                        // caminho do executavel (/proc/self/exe)
+//   sistema.iniciar_solto(prog, args)    // processo que sobrevive ao app (setsid, sem pipes)
+claim rift
+
+attach {process}
+
+rift vein _tbx_getpid() -> i32 bind "getpid" abi c
+rift vein _tbx_readlink(path: obsidian, buf: *stone, n: stone) -> stone bind "readlink" abi c
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+
+namespace sistema {
+    vein e_windows() -> bool { return false; }
+
+    vein pid() -> stone { return _tbx_getpid() as stone; }
+
+    vein exe() -> obsidian {
+        forge out = "";
+        fracture {
+            forge buf: *stone = ofs_alloc(4104);
+            forge n = _tbx_readlink("/proc/self/exe", buf, 4096);
+            if (n > 0 && n < 4096) {
+                *(((buf as stone) + n) as *u8) = 0 as u8;
+                out = ((buf as stone) as obsidian) + "";
+            }
+            ofs_free(buf);
+        }
+        return out;
+    }
+
+    // sh -c 'setsid "$0" "$@" </dev/null >/dev/null 2>&1 &' prog args...: o filho fica numa
+    // sessao propria, sem os pipes do process.spawn (que quebrariam quando o app sair)
+    vein iniciar_solto(prog: obsidian, args: Array<obsidian>) -> bool {
+        forge argv: Array<obsidian> = ["-c", "setsid \"$0\" \"$@\" </dev/null >/dev/null 2>&1 &", prog];
+        forge i = 0;
+        while (i < ofs_array_len(args)) {
+            ofs_array_push(argv, ofs_array_get(args, i));
+            i++;
+        }
+        forge r = process.run("/bin/sh", argv, "");
+        return r.exit_code == 0;
+    }
+}

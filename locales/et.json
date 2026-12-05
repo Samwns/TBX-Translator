@@ -55,5 +55,7 @@
   "verificacao_automatica": "Värskendusi ja uudiseid kontrollitakse käivitamisel automaatselt.",
   "voltar": "Tagasi",
   "changelog_vazio": "Sellel versioonil pole muudatuste kirjeldust.",
-  "efeitos_sonoros": "Luba liidese helid ja märguanded"
+  "efeitos_sonoros": "Luba liidese helid ja märguanded",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

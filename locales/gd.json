@@ -55,5 +55,7 @@
   "verificacao_automatica": "Thèid ùrachaidhean is naidheachdan a sgrùdadh gu fèin-ghluasadach aig àm cur air bhog.",
   "voltar": "Air ais",
   "changelog_vazio": "Chan eil tuairisgeul air atharraichean aig an tionndadh seo.",
-  "efeitos_sonoros": "Dèan comas air fuaimean eadar-aghaidh agus brathan"
+  "efeitos_sonoros": "Dèan comas air fuaimean eadar-aghaidh agus brathan",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

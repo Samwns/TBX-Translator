@@ -55,5 +55,7 @@
   "verificacao_automatica": "Жаңыртуулар жана жаңылыктар ишке киргизилгенде автоматтык түрдө текшерилет.",
   "voltar": "Артка",
   "changelog_vazio": "Бул версияда өзгөрүүлөрдүн сүрөттөлүшү жок.",
-  "efeitos_sonoros": "Интерфейс үндөрүн жана эскертмелерин иштетүү"
+  "efeitos_sonoros": "Интерфейс үндөрүн жана эскертмелерин иштетүү",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

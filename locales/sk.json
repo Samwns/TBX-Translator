@@ -55,5 +55,7 @@
   "verificacao_automatica": "Aktualizácie a novinky sa automaticky kontrolujú pri spustení.",
   "voltar": "Späť",
   "changelog_vazio": "Táto verzia neobsahuje popis zmien.",
-  "efeitos_sonoros": "Povoliť zvuky rozhrania a upozornenia"
+  "efeitos_sonoros": "Povoliť zvuky rozhrania a upozornenia",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

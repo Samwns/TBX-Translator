@@ -55,5 +55,7 @@
   "verificacao_automatica": "Pembaruan dan berita secara otomatis diperiksa saat peluncuran.",
   "voltar": "Kembali",
   "changelog_vazio": "Versi ini tidak memiliki penjelasan perubahan.",
-  "efeitos_sonoros": "Aktifkan suara antarmuka dan notifikasi"
+  "efeitos_sonoros": "Aktifkan suara antarmuka dan notifikasi",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "Güncellemeler ve haberler açılışta otomatik olarak kontrol edilir.",
   "voltar": "Geri",
   "changelog_vazio": "Bu sürümde değişikliklerin açıklaması yoktur.",
-  "efeitos_sonoros": "Arayüz seslerini ve bildirimlerini etkinleştir"
+  "efeitos_sonoros": "Arayüz seslerini ve bildirimlerini etkinleştir",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

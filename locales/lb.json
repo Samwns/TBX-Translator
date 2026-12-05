@@ -55,5 +55,7 @@
   "verificacao_automatica": "Updates an Neiegkeeten ginn automatesch beim Start gepréift.",
   "voltar": "Zréck",
   "changelog_vazio": "Dës Versioun huet keng Beschreiwung vun Ännerungen.",
-  "efeitos_sonoros": "Aktivéiert Interface Kläng an Notifikatiounen"
+  "efeitos_sonoros": "Aktivéiert Interface Kläng an Notifikatiounen",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

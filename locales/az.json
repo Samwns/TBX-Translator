@@ -55,5 +55,7 @@
   "verificacao_automatica": "Yeniləmələr və xəbərlər işə salındıqda avtomatik yoxlanılır.",
   "voltar": "Geri",
   "changelog_vazio": "Bu versiyada dəyişikliklərin təsviri yoxdur.",
-  "efeitos_sonoros": "İnterfeys səsləri və bildirişləri aktivləşdirin"
+  "efeitos_sonoros": "İnterfeys səsləri və bildirişləri aktivləşdirin",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "Gli aggiornamenti e le novità vengono controllati automaticamente al momento del lancio.",
   "voltar": "Indietro",
   "changelog_vazio": "Questa versione non ha una descrizione delle modifiche.",
-  "efeitos_sonoros": "Abilita i suoni e le notifiche dell'interfaccia"
+  "efeitos_sonoros": "Abilita i suoni e le notifiche dell'interfaccia",
+  "criar_patch": "Crea patch",
+  "inj_trad": "INJETTA TRADUZIONE"
 }

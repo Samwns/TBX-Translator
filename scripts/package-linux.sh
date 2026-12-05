@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Build all Linux release formats locally.
+# O app e compilado com o OFS (scripts/build-ofs-app.sh): OFS aponta para o wrapper `ofs`
+# (padrao: o do PATH); OFS_SOURCE e OFS_STDLIB_PATH para as pastas do Obsidian-Fault-Script.
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -12,7 +14,8 @@ need() {
     }
 }
 
-need cargo
+need "${OFS:-ofs}"
+need python3
 need dotnet
 need curl
 
@@ -22,7 +25,7 @@ if ! command -v fpm >/dev/null 2>&1; then
     sudo gem install fpm --no-document
 fi
 
-VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+VERSION="$(sed -nE 's/.*forge VERSAO: obsidian = "([^"]+)".*/\1/p' ofs/core/updater.ofs | head -n 1)"
 VERSION="${VERSION%-alpha}"
 RELEASE_DIR="$PROJECT_DIR/release"
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tbx-package.XXXXXX")"
@@ -32,16 +35,15 @@ APP_DIR="$TEMP_DIR/TBX-Translator-Linux-x64"
 PKG_ROOT="$TEMP_DIR/package-root"
 APPIMAGE_DIR="$TEMP_DIR/AppDir"
 
-echo "==> Compilando TBX Translator"
-cargo build --release
+echo "==> Compilando TBX Translator (OFS)"
+mkdir -p "$APP_DIR"
+bash scripts/build-ofs-app.sh linux "$APP_DIR/TBX-Translator"
 
 echo "==> Publicando extrator Unity"
-mkdir -p "$APP_DIR"
-install -m 755 target/release/tbx-translator "$APP_DIR/TBX-Translator"
 dotnet publish unity_static_extractor/unity_static_extractor.csproj \
     --configuration Release --runtime linux-x64 --self-contained true \
     --output "$APP_DIR/unity_static_extractor"
-cp -a assets BepInEx XUnity_AutoTranslator_bepInEx "$APP_DIR/"
+cp -a assets locales BepInEx XUnity_AutoTranslator_bepInEx "$APP_DIR/"
 mkdir -p "$APP_DIR/third_party/UnityPy"
 cp -a third_party/UnityPy/UnityPy "$APP_DIR/third_party/UnityPy/"
 cp unity_static_extractor/unitypy_extract.py "$APP_DIR/unity_static_extractor/"
@@ -57,13 +59,13 @@ install -Dm644 assets/com.tbx.translator.svg \
     "$PKG_ROOT/usr/share/icons/hicolor/scalable/apps/com.tbx.translator.svg"
 mkdir -p "$RELEASE_DIR"
 
-fpm -s dir -t deb -n tbx-translator -v "$VERSION" -C "$PKG_ROOT" \
+fpm -s dir -t deb -n tbx-translator -v "$VERSION" -C "$PKG_ROOT" -d libx11-6 \
     -p "$RELEASE_DIR/TBX-Translator-Debian-Ubuntu-amd64.deb" \
     --license "CC-BY-NC-SA-4.0" opt usr
-fpm -s dir -t rpm -n tbx-translator -v "$VERSION" -C "$PKG_ROOT" \
+fpm -s dir -t rpm -n tbx-translator -v "$VERSION" -C "$PKG_ROOT" -d libX11 \
     -p "$RELEASE_DIR/TBX-Translator-Fedora-x86_64.rpm" \
     --license "CC-BY-NC-SA-4.0" opt usr
-fpm -s dir -t pacman -n tbx-translator -v "$VERSION" -C "$PKG_ROOT" \
+fpm -s dir -t pacman -n tbx-translator -v "$VERSION" -C "$PKG_ROOT" -d libx11 \
     -p "$RELEASE_DIR/TBX-Translator-Arch-x86_64.pkg.tar.zst" \
     --license "CC-BY-NC-SA-4.0" opt usr
 

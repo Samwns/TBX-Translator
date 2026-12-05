@@ -55,5 +55,7 @@
   "verificacao_automatica": "Aktualizace a novinky jsou automaticky kontrolovány při spuštění.",
   "voltar": "Zpět",
   "changelog_vazio": "Tato verze nemá popis změn.",
-  "efeitos_sonoros": "Povolit zvuky a upozornění rozhraní"
+  "efeitos_sonoros": "Povolit zvuky a upozornění rozhraní",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

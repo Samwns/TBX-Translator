@@ -55,5 +55,7 @@
   "verificacao_automatica": "ዝማኔዎች እና ዜናዎች በሚነሳበት ጊዜ በራስ-ሰር ምልክት ይደረግባቸዋል።",
   "voltar": "ተመለስ",
   "changelog_vazio": "ይህ ስሪት የለውጦች መግለጫ የለውም።",
-  "efeitos_sonoros": "የበይነገጽ ድምፆችን እና ማሳወቂያዎችን አንቃ"
+  "efeitos_sonoros": "የበይነገጽ ድምፆችን እና ማሳወቂያዎችን አንቃ",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -6,6 +6,7 @@
   "selecione_pasta": "Selecione a Pasta do Jogo...",
   "iniciar_trad_renpy": "Iniciar tradução Ren'Py",
   "iniciar_trad_unity": "Iniciar tradução Unity",
+  "iniciar_trad_godot": "Iniciar tradução Godot",
   "abrir_editor": "Abrir editor de textos",
   "logs_vazio": "Aguardando execução...",
   "log_progresso": "Aguarde, tradução rodando em segundo plano...",
@@ -55,5 +56,7 @@
   "verificacao_automatica": "As atualizações e novidades são verificadas automaticamente ao iniciar.",
   "voltar": "Voltar",
   "changelog_vazio": "Esta versão não possui uma descrição de alterações.",
-  "efeitos_sonoros": "Ativar sons da interface e notificações"
+  "efeitos_sonoros": "Ativar sons da interface e notificações",
+  "criar_patch": "Criar Patch",
+  "inj_trad": "INJETAR TRADUÇÃO"
 }

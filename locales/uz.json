@@ -55,5 +55,7 @@
   "verificacao_automatica": "Yangilanishlar va yangiliklar ishga tushirilganda avtomatik ravishda tekshiriladi.",
   "voltar": "Orqaga",
   "changelog_vazio": "Ushbu versiyada o'zgarishlar tavsifi yo'q.",
-  "efeitos_sonoros": "Interfeys tovushlari va bildirishnomalarini yoqing"
+  "efeitos_sonoros": "Interfeys tovushlari va bildirishnomalarini yoqing",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

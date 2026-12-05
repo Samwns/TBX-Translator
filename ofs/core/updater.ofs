@@ -1,17 +1,33 @@
-// TBX Translator (OFS) - verificacao de atualizacao pela ultima release do GitHub.
-// Porte de src/updater.rs (parte de consulta). Baixar e aplicar a atualizacao NAO foi portado
-// (depende de instaladores por sistema); a interface mostra o link da release.
+// TBX Translator (OFS) - atualizacao pela ultima release do GitHub. Porte de src/updater.rs.
 //
 //   updater.buscar()                         // roda em thread (tarefas.rodar): so HTTP
 //                                            // + tarefas.atualizacao(ATUALIZACAO_ACHADA, ..., json)
-//   forge r = updater.interpretar(texto)     // na thread principal: Lancamento
+//   forge r = updater.interpretar(texto)     // na thread principal: Lancamento (+ o pacote deste sistema)
 //   updater.e_mais_nova(r.tag)               // true se a tag e mais nova que a versao atual
+//   updater.baixar(r)                        // em thread: baixa, confere o SHA-256 e manda
+//                                            // ATUALIZACAO_PRONTA com o caminho do pacote
+//   updater.aplicar(pacote)                  // thread principal: grava e inicia o aplicador;
+//                                            // depois o app tem de sair (o aplicador espera o pid)
 //
 // Regra igual a do Rust (is_newer): compara os numeros da versao; uma versao estavel de mesmo
 // numero substitui uma versao alpha local.
+//
+// Tipo de instalacao (detect_install_kind): no Windows, "\program files\" no caminho do exe =
+// instalador, senao portatil; no Linux, APPIMAGE = AppImage, /etc/os-release decide entre Arch,
+// Fedora (rpm) e Debian/Ubuntu (deb); /opt/tbx-translator tambem conta como deb.
+// TBX_UPDATE_URL troca a URL da API (testes locais).
+
+claim rift
 
 attach {http}
 attach {json}
+attach {fs}
+attach {sha256}
+attach {F:sistema.ofs}
+
+extern vein fopen(path: obsidian, mode: obsidian) -> *stone
+extern vein fclose(f: *stone) -> i32
+extern vein fwrite(buf: *stone, sz: stone, n: stone, f: *stone) -> stone
 
 monolith Lancamento {
     tag: obsidian
@@ -19,6 +35,10 @@ monolith Lancamento {
     url: obsidian
     corpo: obsidian
     valido: bool
+    pacote: obsidian      // nome do arquivo para este sistema ("" se a release nao tiver)
+    pacote_url: obsidian
+    pacote_tam: stone
+    pacote_sha: obsidian  // "sha256:..." do GitHub ("" se nao veio)
 }
 
 namespace updater {
@@ -26,7 +46,17 @@ namespace updater {
     forge PAGINA: obsidian = "https://github.com/Samwns/TBX-Translator/releases/latest";
     forge VERSAO: obsidian = "0.0.3-alpha";
 
-    vein versao_atual() -> obsidian { return VERSAO; }
+    // numero do build do CI (o release.yml troca o "" pelo github.run_number antes do ofs build)
+    forge BUILD: obsidian = "";
+
+    // igual ao current_version do Rust: "<base>-build-<n>" quando ha numero de build
+    vein versao_atual() -> obsidian {
+        if (ofs_str_len(BUILD) == 0) { return VERSAO; }
+        forge n = ofs_str_len(VERSAO);
+        forge i = 0;
+        while (i < n && ofs_str_char_at_known(VERSAO, i) != 45) { i++; }
+        return ofs_str_substr(VERSAO, 0, i) + "-build-" + BUILD;
+    }
 
     // numeros da string (qualquer caractere que nao seja digito separa)
     vein numeros(v: obsidian) -> Array<stone> {
@@ -73,7 +103,7 @@ namespace updater {
     // Consulta a API (roda em thread). Nunca toca a interface.
     vein buscar() -> void {
         tremor {
-            forge r = http.request("GET", URL_ULTIMA, "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: TBX-Translator/" + VERSAO + "\r\n", "");
+            forge r = http.request("GET", _url_api(), "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: TBX-Translator/" + VERSAO + "\r\n", "");
             if (r.status == 200) {
                 tarefas.atualizacao(tarefas.ATUALIZACAO_ACHADA, 0, 0, r.body);
             } else {
@@ -94,6 +124,10 @@ namespace updater {
         l.nome = "";
         l.url = PAGINA;
         l.corpo = "";
+        l.pacote = "";
+        l.pacote_url = "";
+        l.pacote_tam = 0;
+        l.pacote_sha = "";
         forge raiz = json.parse(texto);
         if (raiz < 0 || json.kind(raiz) != json.K_OBJ) { return l; }
         forge t = json.get(raiz, "tag_name");
@@ -106,10 +140,283 @@ namespace updater {
         if (u >= 0 && json.is_str(u)) { l.url = json.as_str(u); }
         forge b = json.get(raiz, "body");
         if (b >= 0 && json.is_str(b)) { l.corpo = json.as_str(b); }
+        _ler_pacote(raiz, l);
         l.valido = true;
         return l;
     }
 
-    // A instalacao automatica (baixar, aplicar e reiniciar) ainda nao foi portada.
-    vein aplicacao_automatica() -> bool { return false; }
+    // ---- tipo de instalacao e pacote da release ----
+    forge NENHUM: stone = 0;
+    forge WIN_INSTALADOR: stone = 1;
+    forge WIN_PORTATIL: stone = 2;
+    forge APPIMAGE: stone = 3;
+    forge DEB: stone = 4;
+    forge RPM: stone = 5;
+    forge ARCH: stone = 6;
+
+    forge _tipo_cache: stone = -1;
+
+    vein _url_api() -> obsidian {
+        forge u = env.get("TBX_UPDATE_URL");
+        if (ofs_str_len(u) > 0) { return u; }
+        return URL_ULTIMA;
+    }
+
+    vein _minusculo(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s);
+        forge out = "";
+        forge i = 0;
+        forge ini = 0;
+        while (i < n) {
+            forge c = ofs_str_char_at_known(s, i);
+            if (c >= 65 && c <= 90) {
+                out = out + ofs_str_substr(s, ini, i - ini) + ofs_str_substr("abcdefghijklmnopqrstuvwxyz", c - 65, 1);
+                ini = i + 1;
+            }
+            i++;
+        }
+        return out + ofs_str_substr(s, ini, n - ini);
+    }
+
+    vein _comeca(s: obsidian, pre: obsidian) -> bool {
+        forge n = ofs_str_len(pre);
+        if (ofs_str_len(s) < n) { return false; }
+        return ofs_str_eq(ofs_str_substr(s, 0, n), pre);
+    }
+
+    // valor de "chave=valor" no os-release (minusculo, sem aspas), "" se nao houver
+    vein _os_release(texto: obsidian, chave: obsidian) -> obsidian {
+        forge n = ofs_str_len(texto);
+        forge ini = 0;
+        while (ini < n) {
+            forge fim = ini;
+            while (fim < n && ofs_str_char_at_known(texto, fim) != 10) { fim++; }
+            forge ln = ofs_str_substr(texto, ini, fim - ini);
+            if (_comeca(ln, chave + "=")) {
+                forge v = "";
+                forge k = ofs_str_len(chave) + 1;
+                while (k < ofs_str_len(ln)) {
+                    forge c = ofs_str_char_at_known(ln, k);
+                    if (c != 34 && c != 39 && c != 13) { v = v + ofs_str_substr(ln, k, 1); }
+                    k++;
+                }
+                return _minusculo(v);
+            }
+            ini = fim + 1;
+        }
+        return "";
+    }
+
+    // palavra inteira numa lista separada por espacos (ID_LIKE)
+    vein _tem_palavra(lista: obsidian, palavra: obsidian) -> bool {
+        return ofs_str_eq(lista, palavra) || _comeca(lista, palavra + " ") || ofs_str_contains(lista, " " + palavra + " ") || _termina(lista, " " + palavra);
+    }
+
+    vein _termina(s: obsidian, suf: obsidian) -> bool {
+        forge n = ofs_str_len(suf);
+        if (ofs_str_len(s) < n) { return false; }
+        return ofs_str_eq(ofs_str_substr(s, ofs_str_len(s) - n, n), suf);
+    }
+
+    vein tipo_instalacao() -> stone {
+        if (_tipo_cache >= 0) { return _tipo_cache; }
+        forge t = NENHUM;
+        if (sistema.e_windows()) {
+            forge exe = _minusculo(sistema.exe());
+            if (ofs_str_contains(exe, "\\program files\\") || ofs_str_contains(exe, "\\program files (x86)\\")) { t = WIN_INSTALADOR; } else { t = WIN_PORTATIL; }
+        } else if (ofs_str_len(env.get("APPIMAGE")) > 0) {
+            t = APPIMAGE;
+        } else {
+            forge os = fs.read("/etc/os-release");
+            if (ofs_str_len(os) == 0) { os = fs.read("/usr/lib/os-release"); }
+            forge id = _os_release(os, "ID");
+            forge like = _os_release(os, "ID_LIKE");
+            if (id == "arch" || _tem_palavra(like, "arch")) {
+                t = ARCH;
+            } else if (id == "fedora" || _tem_palavra(like, "fedora")) {
+                t = RPM;
+            } else if (fs.is_dir("/opt/tbx-translator") || id == "ubuntu" || id == "debian" || _tem_palavra(like, "debian") || _tem_palavra(like, "ubuntu")) {
+                t = DEB;
+            }
+        }
+        _tipo_cache = t;
+        return t;
+    }
+
+    vein nome_pacote(t: stone) -> obsidian {
+        if (t == WIN_INSTALADOR) { return "TBX-Translator-Setup.exe"; }
+        if (t == WIN_PORTATIL) { return "TBX-Translator-Windows-x64.zip"; }
+        if (t == APPIMAGE) { return "TBX-Translator-x86_64.AppImage"; }
+        if (t == DEB) { return "TBX-Translator-Debian-Ubuntu-amd64.deb"; }
+        if (t == RPM) { return "TBX-Translator-Fedora-x86_64.rpm"; }
+        if (t == ARCH) { return "TBX-Translator-Arch-x86_64.pkg.tar.zst"; }
+        return "";
+    }
+
+    vein _ler_pacote(raiz: stone, l: Lancamento) -> void {
+        forge quero = _minusculo(nome_pacote(tipo_instalacao()));
+        if (ofs_str_len(quero) == 0) { return; }
+        forge a = json.get(raiz, "assets");
+        if (a < 0 || json.kind(a) != json.K_ARR) { return; }
+        forge i = 0;
+        while (i < json.len(a)) {
+            forge item = json.at(a, i);
+            forge nm = json.get(item, "name");
+            if (nm >= 0 && json.is_str(nm) && _minusculo(json.as_str(nm)) == quero) {
+                l.pacote = json.as_str(nm);
+                forge u = json.get(item, "browser_download_url");
+                if (u >= 0 && json.is_str(u)) { l.pacote_url = json.as_str(u); }
+                forge z = json.get(item, "size");
+                if (z >= 0 && (json.kind(z) == json.K_INT || json.kind(z) == json.K_FLOAT)) { l.pacote_tam = json.as_int(z); }
+                forge d = json.get(item, "digest");
+                if (d >= 0 && json.is_str(d)) { l.pacote_sha = json.as_str(d); }
+                return;
+            }
+            i++;
+        }
+    }
+
+    // ---- download, SHA-256 e aplicacao ----
+    forge _pasta: obsidian = "";
+
+    vein _dirname(p: obsidian) -> obsidian {
+        forge i = ofs_str_len(p) - 1;
+        while (i >= 0) {
+            forge c = ofs_str_char_at_known(p, i);
+            if (c == 47 || c == 92) { return ofs_str_substr(p, 0, i); }
+            i--;
+        }
+        return ".";
+    }
+
+    vein _pasta_temp() -> obsidian {
+        forge base = env.get("TEMP");
+        if (!sistema.e_windows()) {
+            base = env.get("TMPDIR");
+            if (ofs_str_len(base) == 0) { base = "/tmp"; }
+        }
+        if (ofs_str_len(base) == 0) { base = "."; }
+        forge p = fs.join(base, "tbx-update-" + ofs_stone_to_obsidian(sistema.pid()));
+        if (fs.exists(p)) { fs.remove_all(p); }
+        if (!fs.mkdir_all(p)) { return ""; }
+        return p;
+    }
+
+    vein _gravar(caminho: obsidian, base: *stone, n: stone) -> bool {
+        forge f = fopen(caminho, "wb");
+        if (f == null) { return false; }
+        forge w = fwrite(base, 1, n, f);
+        fclose(f);
+        return w == n;
+    }
+
+    vein _status(t: obsidian) -> void { tarefas.atualizacao(tarefas.ATUALIZACAO_STATUS, 0, 0, t); }
+    vein _erro(t: obsidian) -> void { tarefas.atualizacao(tarefas.ATUALIZACAO_ERRO, 0, 0, t); }
+
+    vein _mb(n: stone) -> obsidian {
+        forge d = (n * 10 + 524288) / 1048576;
+        return ofs_stone_to_obsidian(d / 10) + "," + ofs_stone_to_obsidian(d % 10) + " MB";
+    }
+
+    // Roda em thread (tarefas.rodar). Termina com ATUALIZACAO_PRONTA (texto = pacote) ou ERRO.
+    vein baixar(l: Lancamento) -> void {
+        tremor {
+            if (tipo_instalacao() == NENHUM) {
+                _erro("Não foi possível identificar como o TBX foi instalado neste sistema.");
+                return;
+            }
+            if (ofs_str_len(l.pacote) == 0 || ofs_str_len(l.pacote_url) == 0) {
+                _erro("A release não contém o pacote " + nome_pacote(tipo_instalacao()) + ".");
+                return;
+            }
+            if (!_comeca(l.pacote_sha, "sha256:")) {
+                _erro("A release não informou o SHA-256 do arquivo.");
+                return;
+            }
+            forge pasta = _pasta_temp();
+            if (ofs_str_len(pasta) == 0) {
+                _erro("Não foi possível preparar a atualização.");
+                return;
+            }
+            _pasta = pasta;
+            forge tam = "";
+            if (l.pacote_tam > 0) { tam = " (" + _mb(l.pacote_tam) + ")"; }
+            _status(i18n.t("baixando_atualizacao") + ": " + l.pacote + tam + "...");
+            forge r = http.request("GET", l.pacote_url, "Accept: application/octet-stream\r\nUser-Agent: TBX-Translator/" + VERSAO + "\r\n", "");
+            if (r.status != 200 || r.body_ptr == null) {
+                forge motivo = http.last_error;
+                if (r.status != 0) { motivo = "HTTP " + ofs_stone_to_obsidian(r.status); }
+                _erro("Falha no download da atualização: " + motivo);
+                return;
+            }
+            if (l.pacote_tam > 0 && r.body_len != l.pacote_tam) {
+                _erro("Download interrompido: " + _mb(r.body_len) + " de " + _mb(l.pacote_tam) + ".");
+                return;
+            }
+            _status(i18n.t("verificando_integridade"));
+            forge esperado = _minusculo(ofs_str_substr(l.pacote_sha, 7, ofs_str_len(l.pacote_sha) - 7));
+            forge obtido = "";
+            fracture { obtido = _minusculo(sha256.bytes(r.body_ptr as stone, r.body_len)); }
+            if (obtido != esperado) {
+                _erro("A atualização baixada falhou na verificação SHA-256 e foi recusada.");
+                return;
+            }
+            forge pacote = fs.join(pasta, l.pacote);
+            if (!_gravar(pacote, r.body_ptr, r.body_len)) {
+                _erro("Não foi possível salvar a atualização.");
+                return;
+            }
+            _status(i18n.t("aplicando_reiniciando"));
+            tarefas.atualizacao(tarefas.ATUALIZACAO_PRONTA, 0, 0, pacote);
+        } catch (e: obsidian) {
+            _erro("Falha na atualização: " + e);
+        }
+    }
+
+    forge _SH_ESPERA: obsidian = "#!/bin/sh\npid=\"$1\"; package=\"$2\"; target=\"$3\"\nwhile kill -0 \"$pid\" 2>/dev/null; do sleep 0.2; done\n";
+
+    vein _script_linux(t: stone) -> obsidian {
+        if (t == APPIMAGE) {
+            return _SH_ESPERA + "chmod +x \"$package\" || exit 1\nmv -f \"$package\" \"$target\" || exit 1\nrm -rf -- \"$(dirname \"$0\")\"\nexec \"$target\"\n";
+        }
+        forge cmd = "pkexec dpkg -i \"$package\"";
+        if (t == RPM) { cmd = "pkexec rpm -U --replacepkgs \"$package\""; }
+        if (t == ARCH) { cmd = "pkexec pacman -U --noconfirm \"$package\""; }
+        return _SH_ESPERA + cmd + " || exit 1\nrm -rf -- \"$(dirname \"$package\")\"\nexec \"$target\"\n";
+    }
+
+    forge _PS_INSTALADOR: obsidian = "param($ProcessId, $Package, $TargetDir, $Executable)\r\nWait-Process -Id $ProcessId -ErrorAction SilentlyContinue\r\n$process = Start-Process -FilePath $Package -ArgumentList '/VERYSILENT','/CLOSEAPPLICATIONS','/SUPPRESSMSGBOXES','/NORESTART' -Verb RunAs -Wait -PassThru\r\nif ($process.ExitCode -eq 0) { Start-Process -FilePath $Executable }\r\n";
+
+    // portatil: extrai o zip, pula a primeira pasta (como o Rust) e copia por cima do programa
+    forge _PS_PORTATIL: obsidian = "param($ProcessId, $Package, $TargetDir, $Executable)\r\nWait-Process -Id $ProcessId -ErrorAction SilentlyContinue\r\n$out = Join-Path (Split-Path -Parent $Package) 'portable'\r\nExpand-Archive -LiteralPath $Package -DestinationPath $out -Force\r\n$items = @(Get-ChildItem -LiteralPath $out)\r\n$src = $out\r\nif ($items.Count -eq 1 -and $items[0].PSIsContainer) { $src = $items[0].FullName }\r\nfor ($i = 0; $i -lt 50; $i++) {\r\n  try { Get-ChildItem -LiteralPath $src | Copy-Item -Destination $TargetDir -Recurse -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 200 }\r\n}\r\nStart-Process -FilePath $Executable\r\n";
+
+    // Thread principal: grava e inicia o aplicador. Devolve "" se deu certo (o app deve sair
+    // em seguida) ou a mensagem de erro.
+    vein aplicar(pacote: obsidian) -> obsidian {
+        forge t = tipo_instalacao();
+        forge pasta = _dirname(pacote);
+        forge exe = sistema.exe();
+        if (sistema.e_windows()) {
+            if (ofs_str_len(exe) == 0) { return "Não foi possível localizar o executável."; }
+            forge ps = fs.join(pasta, "tbx-apply-update.ps1");
+            forge corpo = _PS_PORTATIL;
+            if (t == WIN_INSTALADOR) { corpo = _PS_INSTALADOR; }
+            if (!fs.write(ps, corpo)) { return "Não foi possível criar o aplicador."; }
+            forge args: Array<obsidian> = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ps, ofs_stone_to_obsidian(sistema.pid()), pacote, _dirname(exe), exe];
+            if (!sistema.iniciar_solto("powershell.exe", args)) { return "Não foi possível iniciar o aplicador."; }
+            return "";
+        }
+        forge alvo = exe;
+        if (t == APPIMAGE) {
+            forge ai = env.get("APPIMAGE");
+            if (ofs_str_len(ai) > 0) { alvo = ai; }
+        }
+        if (ofs_str_len(alvo) == 0) { return "Não foi possível localizar o executável."; }
+        forge sh = fs.join(pasta, "tbx-apply-update.sh");
+        if (!fs.write(sh, _script_linux(t))) { return "Não foi possível criar o aplicador."; }
+        if (!fs.set_executable(sh)) { return "Não foi possível autorizar o aplicador."; }
+        forge args2: Array<obsidian> = [ofs_stone_to_obsidian(sistema.pid()), pacote, alvo];
+        if (!sistema.iniciar_solto(sh, args2)) { return "Não foi possível iniciar o aplicador."; }
+        return "";
+    }
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "Atnaujinimai ir naujienos automatiškai tikrinami paleidžiant.",
   "voltar": "Atgal",
   "changelog_vazio": "Šioje versijoje nėra pakeitimų aprašymo.",
-  "efeitos_sonoros": "Įgalinti sąsajos garsus ir pranešimus"
+  "efeitos_sonoros": "Įgalinti sąsajos garsus ir pranešimus",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

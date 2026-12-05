@@ -55,5 +55,7 @@
   "verificacao_automatica": "تازه او خبرونه په اوتومات ډول په لانچ کې چیک کیږي.",
   "voltar": "شاته",
   "changelog_vazio": "دا نسخه د بدلونونو تفصیل نلري.",
-  "efeitos_sonoros": "د انٹرفیس غږونه او خبرتیاوې فعال کړئ"
+  "efeitos_sonoros": "د انٹرفیس غږونه او خبرتیاوې فعال کړئ",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "දියත් කිරීමේදී යාවත්කාලීන සහ පුවත් ස්වයංක්‍රීයව පරීක්ෂා කෙරේ.",
   "voltar": "ආපසු",
   "changelog_vazio": "මෙම අනුවාදයේ වෙනස්කම් පිළිබඳ විස්තරයක් නොමැත.",
-  "efeitos_sonoros": "අතුරුමුහුණත් ශබ්ද සහ දැනුම්දීම් සබල කරන්න"
+  "efeitos_sonoros": "අතුරුමුහුණත් ශබ්ද සහ දැනුම්දීම් සබල කරන්න",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "Updates en nieuws worden automatisch gecontroleerd bij de lancering.",
   "voltar": "Terug",
   "changelog_vazio": "Deze versie bevat geen beschrijving van wijzigingen.",
-  "efeitos_sonoros": "Schakel interfacegeluiden en meldingen in"
+  "efeitos_sonoros": "Schakel interfacegeluiden en meldingen in",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

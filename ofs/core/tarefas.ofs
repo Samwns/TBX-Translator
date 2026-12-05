@@ -24,6 +24,7 @@ namespace tarefas {
     forge ATUALIZACAO_STATUS: stone = 8;
     forge ATUALIZACAO_PROGRESSO: stone = 9;
     forge ATUALIZACAO_ERRO: stone = 10;
+    forge ATUALIZACAO_PRONTA: stone = 11; // texto = pacote baixado e conferido
 
     forge MOTOR_RENPY: stone = 0;
     forge MOTOR_UNITY: stone = 1;

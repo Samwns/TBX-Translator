@@ -55,5 +55,7 @@
   "verificacao_automatica": "Oppdateringer og nyheter sjekkes automatisk ved lansering.",
   "voltar": "Tilbake",
   "changelog_vazio": "Denne versjonen har ingen beskrivelse av endringer.",
-  "efeitos_sonoros": "Aktiver grensesnittlyder og varsler"
+  "efeitos_sonoros": "Aktiver grensesnittlyder og varsler",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

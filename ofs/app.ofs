@@ -85,6 +85,11 @@ namespace app {
     forge upd_url: obsidian = "";
     forge upd_corpo: obsidian = "";
     forge upd_status: obsidian = "";
+    forge upd_baixando: bool = false;
+    forge upd_pacote: obsidian = "";
+    forge upd_pacote_url: obsidian = "";
+    forge upd_pacote_tam: stone = 0;
+    forge upd_pacote_sha: obsidian = "";
     forge changelog: obsidian = "";
     forge ver_changelog: bool = false;
 
@@ -314,7 +319,7 @@ namespace app {
 
     // o ON_FRAME fica ativo enquanto ha tarefa, atualizacao ou som
     vein _precisa_quadros() -> bool {
-        if (fila_em_lote || upd_checando) { return true; }
+        if (fila_em_lote || upd_checando || upd_baixando) { return true; }
         if (rod[0] != 0 || rod[1] != 0 || rod[2] != 0 || rod[3] != 0 || rod[4] != 0 || rod[5] != 0) { return true; }
         return sound.ativo();
     }
@@ -1625,6 +1630,10 @@ namespace app {
         upd_nome = l.nome;
         upd_url = l.url;
         upd_corpo = l.corpo;
+        upd_pacote = l.pacote;
+        upd_pacote_url = l.pacote_url;
+        upd_pacote_tam = l.pacote_tam;
+        upd_pacote_sha = l.pacote_sha;
         upd_tem = updater.e_mais_nova(l.tag);
         if (upd_tem) {
             upd_status = "Nova versão disponível: " + l.nome;
@@ -1634,10 +1643,38 @@ namespace app {
         if (l.tag == updater.versao_atual() && ofs_str_len(l.corpo) > 0) { changelog = l.corpo; }
     }
 
-    // a instalacao automatica ainda nao foi portada: mostra o aviso e o link da release
+    // baixa o pacote deste sistema em thread, confere o SHA-256 e, na ATUALIZACAO_PRONTA,
+    // inicia o aplicador e fecha o app (porte de download_apply_and_restart)
     vein baixar_atualizacao() -> void {
-        upd_status = "A instalação automática ainda não foi portada; abra a página da release.";
+        if (!pode_atualizar()) { return; }
+        forge l: Lancamento;
+        l.tag = upd_tag;
+        l.nome = upd_nome;
+        l.url = upd_url;
+        l.corpo = "";
+        l.valido = true;
+        l.pacote = upd_pacote;
+        l.pacote_url = upd_pacote_url;
+        l.pacote_tam = upd_pacote_tam;
+        l.pacote_sha = upd_pacote_sha;
+        upd_baixando = true;
+        upd_silencioso = false;
+        upd_status = i18n.t("baixando_atualizacao") + "...";
+        _atualizar_animacao();
+        tarefas.rodar(tarefas.MOTOR_GERAL, geode () -> void { updater.baixar(l); });
         oal.refresh();
+    }
+
+    vein _aplicar_atualizacao(pacote: obsidian) -> void {
+        forge erro = updater.aplicar(pacote);
+        if (ofs_str_len(erro) > 0) {
+            upd_baixando = false;
+            upd_status = erro;
+            _alerta(true, "Atualização", erro);
+            return;
+        }
+        salvar_config();
+        oal.quit();
     }
 
     vein abrir_release() -> void {
@@ -1804,8 +1841,11 @@ namespace app {
                 }
             } else if (t == tarefas.ATUALIZACAO_ACHADA) {
                 _achou_atualizacao(txt);
+            } else if (t == tarefas.ATUALIZACAO_PRONTA) {
+                _aplicar_atualizacao(txt);
             } else if (t == tarefas.ATUALIZACAO_ERRO) {
                 upd_checando = false;
+                upd_baixando = false;
                 if (!upd_silencioso) {
                     upd_status = txt;
                     _alerta(true, "Atualização", txt);
@@ -1904,7 +1944,8 @@ namespace app {
     vein upd_tag_texto() -> obsidian { return upd_tag; }
     vein upd_sem_corpo() -> bool { return ofs_str_len(upd_corpo) == 0; }
     vein alguma_rodando() -> bool { return rod[0] != 0 || rod[1] != 0 || rod[2] != 0 || rod[3] != 0; }
-    vein pode_atualizar() -> bool { return upd_tem && !alguma_rodando(); }
+    vein pode_atualizar() -> bool { return upd_tem && !upd_baixando && !alguma_rodando(); }
+    vein upd_baixando_on() -> bool { return upd_baixando; }
 
     // jogo selecionado: status da deteccao
     vein tem_status() -> bool { return ofs_str_len(status) > 0; }

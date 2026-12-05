@@ -55,5 +55,7 @@
   "verificacao_automatica": "Actualizările și știrile sunt verificate automat la lansare.",
   "voltar": "Înapoi",
   "changelog_vazio": "Această versiune nu are o descriere a modificărilor.",
-  "efeitos_sonoros": "Activați sunetele și notificările interfeței"
+  "efeitos_sonoros": "Activați sunetele și notificările interfeței",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

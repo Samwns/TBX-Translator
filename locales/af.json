@@ -55,5 +55,7 @@
   "verificacao_automatica": "Opdaterings en nuus word outomaties by bekendstelling nagegaan.",
   "voltar": "Terug",
   "changelog_vazio": "Hierdie weergawe het nie 'n beskrywing van veranderinge nie.",
-  "efeitos_sonoros": "Aktiveer koppelvlakklanke en -kennisgewings"
+  "efeitos_sonoros": "Aktiveer koppelvlakklanke en -kennisgewings",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

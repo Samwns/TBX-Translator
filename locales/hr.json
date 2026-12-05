@@ -55,5 +55,7 @@
   "verificacao_automatica": "Ažuriranja i novosti automatski se provjeravaju pri pokretanju.",
   "voltar": "Natrag",
   "changelog_vazio": "Ova verzija nema opis promjena.",
-  "efeitos_sonoros": "Omogućite zvukove sučelja i obavijesti"
+  "efeitos_sonoros": "Omogućite zvukove sučelja i obavijesti",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

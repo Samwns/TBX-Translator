@@ -55,5 +55,7 @@
   "verificacao_automatica": "Les actualitzacions i les notícies es revisen automàticament al llançament.",
   "voltar": "Tornar",
   "changelog_vazio": "Aquesta versió no té una descripció dels canvis.",
-  "efeitos_sonoros": "Activa els sons i les notificacions de la interfície"
+  "efeitos_sonoros": "Activa els sons i les notificacions de la interfície",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

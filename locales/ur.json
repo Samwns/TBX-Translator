@@ -55,5 +55,7 @@
   "verificacao_automatica": "اپ ڈیٹس اور خبریں لانچ کے وقت خود بخود چیک کی جاتی ہیں۔",
   "voltar": "واپس",
   "changelog_vazio": "اس ورژن میں تبدیلیوں کی تفصیل نہیں ہے۔",
-  "efeitos_sonoros": "انٹرفیس آوازوں اور اطلاعات کو فعال کریں۔"
+  "efeitos_sonoros": "انٹرفیس آوازوں اور اطلاعات کو فعال کریں۔",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

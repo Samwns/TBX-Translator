@@ -55,5 +55,7 @@
   "verificacao_automatica": "Жаңартулар мен жаңалықтар іске қосылған кезде автоматты түрде тексеріледі.",
   "voltar": "Артқа",
   "changelog_vazio": "Бұл нұсқада өзгерістердің сипаттамасы жоқ.",
-  "efeitos_sonoros": "Интерфейс дыбыстары мен хабарландыруларды қосыңыз"
+  "efeitos_sonoros": "Интерфейс дыбыстары мен хабарландыруларды қосыңыз",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

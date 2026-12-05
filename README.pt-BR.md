@@ -37,28 +37,24 @@ A [release mais recente](https://github.com/Samwns/TBX-Translator/releases/lates
 - Arch Linux (`.pkg.tar.zst`)
 - Linux portátil (`.AppImage`)
 
-A versão exibida no aplicativo, nos pacotes e nas releases vem do `Cargo.toml`;
+A versão exibida no aplicativo, nos pacotes e nas releases vem do `VERSAO` em `ofs/core/updater.ofs`;
 o número do build é acrescentado automaticamente pelo GitHub Actions.
 
 ## Desenvolvimento
 
-Requer Rust estável. O .NET SDK 8 é necessário para desenvolver o extrator Unity.
+O app é escrito em [OFS](https://github.com/Samwns/Obsidian-Fault-Script) (`ofs/app.oal`). Instale o OFS (ou compile de um clone com `scripts/install-ofs.sh <clone>`). O .NET SDK 8 é necessário para o extrator Unity.
 
 ```bash
 # Fedora
-sudo dnf install dotnet-sdk-8.0
+sudo dnf install dotnet-sdk-8.0 clang libX11-devel
 
 # Debian/Ubuntu
-sudo apt install dotnet-sdk-8.0 libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libssl-dev
+sudo apt install dotnet-sdk-8.0 clang libx11-dev
 
-cargo run
+cd ofs && ofs run app.oal
 ```
 
-Para criar os pacotes suportados na plataforma atual:
-
-```bash
-cargo package-all
-```
+Os pacotes do Linux saem com `scripts/package-linux.sh`. O executável do Windows é compilado no Linux (`scripts/build-ofs-app.sh windows release/TBX-Translator.exe`, precisa do `mingw-w64`); o instalador e o zip portátil saem no Windows com `scripts/package-windows.sh`.
 
 ## Documentação
 

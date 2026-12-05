@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Build the Windows installer locally. Run this from an MSYS2 MINGW64 shell.
+# O TBX-Translator.exe vem pronto (compilado com o OFS no Linux, por compilacao cruzada:
+# scripts/build-ofs-app.sh windows). Caminho em TBX_WINDOWS_EXE (padrao:
+# release/TBX-Translator.exe).
 set -euo pipefail
 
 if [[ "${MSYSTEM:-}" != "MINGW64" ]]; then
@@ -10,7 +13,7 @@ fi
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_DIR"
 export PATH="/mingw64/bin:/c/Program Files/dotnet:$PATH"
-VERSION="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+VERSION="$(sed -nE 's/.*forge VERSAO: obsidian = "([^"]+)".*/\1/p' ofs/core/updater.ofs | head -n 1)"
 export TBX_PACKAGE_VERSION="$VERSION"
 
 need() {
@@ -20,16 +23,18 @@ need() {
     }
 }
 
-need cargo
 need dotnet.exe
 
-echo "==> Compilando TBX Translator para Windows"
-cargo build --release
+EXE="${TBX_WINDOWS_EXE:-$PROJECT_DIR/release/TBX-Translator.exe}"
+if [[ ! -f "$EXE" ]]; then
+    echo "Erro: $EXE nao existe. Gere no Linux: scripts/build-ofs-app.sh windows release/TBX-Translator.exe" >&2
+    exit 1
+fi
 
 STAGE_DIR="$PROJECT_DIR/release/TBX-Translator-Windows-x64"
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR"
-cp target/release/tbx-translator.exe "$STAGE_DIR/TBX-Translator.exe"
+cp "$EXE" "$STAGE_DIR/TBX-Translator.exe"
 
 echo "==> Publicando extrator Unity"
 dotnet.exe publish unity_static_extractor/unity_static_extractor.csproj \
@@ -37,7 +42,7 @@ dotnet.exe publish unity_static_extractor/unity_static_extractor.csproj \
     --output "$STAGE_DIR/unity_static_extractor"
 
 echo "==> Copiando assets e dependências"
-cp -a assets BepInEx XUnity_AutoTranslator_bepInEx "$STAGE_DIR/"
+cp -a assets locales BepInEx XUnity_AutoTranslator_bepInEx "$STAGE_DIR/"
 mkdir -p "$STAGE_DIR/third_party/UnityPy"
 cp -a third_party/UnityPy/UnityPy "$STAGE_DIR/third_party/UnityPy/"
 cp unity_static_extractor/unitypy_extract.py "$STAGE_DIR/unity_static_extractor/"

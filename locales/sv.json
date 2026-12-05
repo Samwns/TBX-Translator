@@ -55,5 +55,7 @@
   "verificacao_automatica": "Uppdateringar och nyheter kontrolleras automatiskt vid lansering.",
   "voltar": "Tillbaka",
   "changelog_vazio": "Denna version har ingen beskrivning av ändringar.",
-  "efeitos_sonoros": "Aktivera gränssnittsljud och aviseringar"
+  "efeitos_sonoros": "Aktivera gränssnittsljud och aviseringar",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

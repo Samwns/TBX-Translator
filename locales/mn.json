@@ -55,5 +55,7 @@
   "verificacao_automatica": "Шинэчлэлт болон мэдээг эхлүүлэх үед автоматаар шалгадаг.",
   "voltar": "Буцах",
   "changelog_vazio": "Энэ хувилбарт өөрчлөлтийн тайлбар байхгүй байна.",
-  "efeitos_sonoros": "Интерфэйсийн дуу болон мэдэгдлийг идэвхжүүлнэ үү"
+  "efeitos_sonoros": "Интерфэйсийн дуу болон мэдэгдлийг идэвхжүүлнэ үү",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "लॉन्च के समय अपडेट और समाचार स्वचालित रूप से जांचे जाते हैं।",
   "voltar": "वापस",
   "changelog_vazio": "इस संस्करण में परिवर्तनों का विवरण नहीं है.",
-  "efeitos_sonoros": "इंटरफ़ेस ध्वनियाँ और सूचनाएं सक्षम करें"
+  "efeitos_sonoros": "इंटरफ़ेस ध्वनियाँ और सूचनाएं सक्षम करें",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

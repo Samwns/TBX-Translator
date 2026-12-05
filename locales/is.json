@@ -55,5 +55,7 @@
   "verificacao_automatica": "Uppfærslur og fréttir eru sjálfkrafa athugaðar við ræsingu.",
   "voltar": "Til baka",
   "changelog_vazio": "Þessi útgáfa hefur ekki lýsingu á breytingum.",
-  "efeitos_sonoros": "Virkja viðmótshljóð og tilkynningar"
+  "efeitos_sonoros": "Virkja viðmótshljóð og tilkynningar",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

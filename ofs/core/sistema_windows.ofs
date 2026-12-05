@@ -1,0 +1,96 @@
+// TBX Translator (OFS) - dados do processo e inicio de processos soltos (Windows).
+// Mesmo namespace e assinaturas de sistema.ofs.
+claim rift, abyss
+
+rift vein _tbx_GetCurrentProcessId() -> u32 bind "GetCurrentProcessId" abi c
+rift vein _tbx_GetModuleFileNameW(h: *stone, buf: *u16, n: u32) -> u32 bind "GetModuleFileNameW" abi c
+rift vein _tbx_W2M(cp: u32, flags: u32, src: *u16, srclen: i32, dst: *u8, dstlen: i32, def: *stone, used: *stone) -> i32 bind "WideCharToMultiByte" abi c
+rift vein _tbx_M2W(cp: u32, flags: u32, src: obsidian, srclen: i32, dst: *u16, dstlen: i32) -> i32 bind "MultiByteToWideChar" abi c
+rift vein _tbx_CreateProcessW(app: *u16, cmdline: *u16, pa: *stone, ta: *stone, inherit: i32, flags: u32, env: *stone, cwd: *u16, si: *stone, pi: *stone) -> i32 bind "CreateProcessW" abi c
+rift vein _tbx_CloseHandle(h: *stone) -> i32 bind "CloseHandle" abi c
+extern vein ofs_alloc(size: stone) -> *stone
+extern vein ofs_free(ptr: *stone) -> void
+extern vein memset(dst: *stone, ch: i32, size: stone) -> *stone
+
+namespace sistema {
+    vein e_windows() -> bool { return true; }
+
+    vein pid() -> stone { return _tbx_GetCurrentProcessId() as stone; }
+
+    vein exe() -> obsidian {
+        forge out = "";
+        abyss {
+            forge w: *stone = ofs_alloc(65536);
+            forge n = _tbx_GetModuleFileNameW(null, w as *u16, 32760 as u32) as stone;
+            if (n > 0 && n < 32760) {
+                forge tam = _tbx_W2M(65001 as u32, 0 as u32, w as *u16, -1 as i32, null, 0 as i32, null, null) as stone;
+                if (tam > 0) {
+                    forge b: *stone = ofs_alloc(tam + 4);
+                    _tbx_W2M(65001 as u32, 0 as u32, w as *u16, -1 as i32, b as *u8, tam as i32, null, null);
+                    out = ((b as stone) as obsidian) + "";
+                    ofs_free(b);
+                }
+            }
+            ofs_free(w);
+        }
+        return out;
+    }
+
+    // aspas no estilo do CommandLineToArgvW (argumentos com espaco ou aspas)
+    vein _aspas(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s);
+        forge precisa = n == 0;
+        forge i = 0;
+        while (i < n) {
+            forge c = ofs_str_char_at_known(s, i);
+            if (c == 32 || c == 9 || c == 34) { precisa = true; }
+            i++;
+        }
+        if (!precisa) { return s; }
+        forge out = "\"";
+        i = 0;
+        forge inicio = 0;
+        while (i < n) {
+            if (ofs_str_char_at_known(s, i) == 34) {
+                out = out + ofs_str_substr(s, inicio, i - inicio) + "\\\"";
+                inicio = i + 1;
+            }
+            i++;
+        }
+        return out + ofs_str_substr(s, inicio, n - inicio) + "\"";
+    }
+
+    // CreateProcessW sem janela (CREATE_NO_WINDOW) e sem herdar handles: o filho segue
+    // rodando quando o app sai
+    vein iniciar_solto(prog: obsidian, args: Array<obsidian>) -> bool {
+        forge linha = _aspas(prog);
+        forge i = 0;
+        while (i < ofs_array_len(args)) {
+            linha = linha + " " + _aspas(ofs_array_get(args, i));
+            i++;
+        }
+        forge ok = false;
+        abyss {
+            forge n = _tbx_M2W(65001 as u32, 0 as u32, linha, -1 as i32, null, 0 as i32) as stone;
+            if (n <= 0) { return false; }
+            forge w: *stone = ofs_alloc(n * 2 + 4);
+            _tbx_M2W(65001 as u32, 0 as u32, linha, -1 as i32, w as *u16, n as i32);
+            forge si: *stone = ofs_alloc(104);
+            forge pi: *stone = ofs_alloc(24);
+            memset(si, 0, 104);
+            memset(pi, 0, 24);
+            *(si as *u32) = 104 as u32;
+            // CREATE_NO_WINDOW (0x08000000) | CREATE_NEW_PROCESS_GROUP (0x200)
+            forge r = _tbx_CreateProcessW(null, w as *u16, null, null, 0 as i32, 134218240 as u32, null, null, si, pi);
+            if (r != (0 as i32)) {
+                ok = true;
+                _tbx_CloseHandle((*pi) as *stone);
+                _tbx_CloseHandle((*(fault_step(pi, 1))) as *stone);
+            }
+            ofs_free(w);
+            ofs_free(si);
+            ofs_free(pi);
+        }
+        return ok;
+    }
+}

@@ -55,5 +55,7 @@
   "verificacao_automatica": "ការអាប់ដេត និងព័ត៌មានត្រូវបានពិនិត្យដោយស្វ័យប្រវត្តិនៅពេលបើកដំណើរការ។",
   "voltar": "ត្រឡប់មកវិញ",
   "changelog_vazio": "កំណែនេះមិនមានការពិពណ៌នាអំពីការផ្លាស់ប្តូរទេ។",
-  "efeitos_sonoros": "បើកដំណើរការសំឡេង និងការជូនដំណឹង"
+  "efeitos_sonoros": "បើកដំណើរការសំឡេង និងការជូនដំណឹង",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "განახლებები და სიახლეები ავტომატურად შემოწმდება გაშვებისას.",
   "voltar": "უკან",
   "changelog_vazio": "ამ ვერსიას არ აქვს ცვლილებების აღწერა.",
-  "efeitos_sonoros": "ჩართეთ ინტერფეისის ხმები და შეტყობინებები"
+  "efeitos_sonoros": "ჩართეთ ინტერფეისის ხმები და შეტყობინებები",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "Izibuyekezo nezindaba zihlolwa ngokuzenzakalelayo lapho kwethulwa.",
   "voltar": "Emuva",
   "changelog_vazio": "Le nguqulo ayinayo incazelo yezinguquko.",
-  "efeitos_sonoros": "Nika amandla imisindo yokusebenzelana nezaziso"
+  "efeitos_sonoros": "Nika amandla imisindo yokusebenzelana nezaziso",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

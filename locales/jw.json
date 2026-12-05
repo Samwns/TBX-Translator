@@ -55,5 +55,7 @@
   "verificacao_automatica": "Nganyari lan warta kanthi otomatis dicenthang nalika diluncurake.",
   "voltar": "Mbalik",
   "changelog_vazio": "Versi iki ora duwe katrangan babagan owah-owahan.",
-  "efeitos_sonoros": "Aktifake swara antarmuka lan kabar"
+  "efeitos_sonoros": "Aktifake swara antarmuka lan kabar",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

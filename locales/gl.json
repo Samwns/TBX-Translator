@@ -55,5 +55,7 @@
   "verificacao_automatica": "As actualizacións e as noticias compróbanse automaticamente no lanzamento.",
   "voltar": "Atrás",
   "changelog_vazio": "Esta versión non ten unha descrición dos cambios.",
-  "efeitos_sonoros": "Activa os sons e as notificacións da interface"
+  "efeitos_sonoros": "Activa os sons e as notificacións da interface",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

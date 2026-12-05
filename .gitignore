@@ -67,6 +67,8 @@ bin/
 obj/
 **/bin/
 **/obj/
+# ferramentas do Unreal (repak + Oodle) que vao nos pacotes do app
+!assets/bin/
 
 # Python
 __pycache__/

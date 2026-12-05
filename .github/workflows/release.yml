@@ -30,7 +30,7 @@ jobs:
       - id: version
         shell: bash
         run: |
-          base_version="$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n 1)"
+          base_version="$(sed -nE 's/.*forge VERSAO: obsidian = "([^"]+)".*/\1/p' ofs/core/updater.ofs | head -n 1)"
           base_version="${base_version%%-*}"
           tag_name="v${base_version}-build-${{ github.run_number }}"
           previous_tag="$(git tag --list "v${base_version}-build-*" --sort=-v:refname | head -n 1)"
@@ -39,19 +39,31 @@ jobs:
           echo "release_name=TBX Translator v${base_version} (build ${{ github.run_number }})" >> "$GITHUB_OUTPUT"
           echo "previous_tag=${previous_tag}" >> "$GITHUB_OUTPUT"
 
+  # O app e OFS (ofs/app.oal): o compilador vem do repositorio do OFS, no ref abaixo.
   linux:
     name: Build Linux x64
     runs-on: ubuntu-22.04
     env:
       TBX_BUILD_NUMBER: ${{ github.run_number }}
+      OFS: ${{ github.workspace }}/_ofs/selfhost/ofs
+      OFS_SOURCE: ${{ github.workspace }}/_ofs/ofs
+      OFS_STDLIB_PATH: ${{ github.workspace }}/_ofs/ofs/stdlib
+      OFS_SEMI: "off"
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-      - name: Install GTK4 and packaging tools
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev ruby-full libarchive-tools
+      - uses: actions/checkout@v4
+        with:
+          repository: Samwns/Obsidian-Fault-Script
+          ref: ${{ vars.OFS_REF || 'main' }}
+          path: _ofs
+      - name: Install build and packaging tools
+        run: sudo apt-get update && sudo apt-get install -y clang libx11-dev ruby-full libarchive-tools
+      - name: Build OFS
+        run: bash scripts/install-ofs.sh _ofs
       - name: Create Linux release packages
-        run: cargo package-linux
+        run: bash scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: TBX-Translator-Linux-x64
@@ -61,11 +73,40 @@ jobs:
             release/TBX-Translator-Arch-x86_64.pkg.tar.zst
             release/TBX-Translator-x86_64.AppImage
 
-  windows:
-    name: Build Windows x64
-    runs-on: windows-latest
+  # TBX-Translator.exe por compilacao cruzada (mingw). Ubuntu 24.04: o alvo Windows do ofs
+  # pede clang 15+; liga com lld (TBX_MINGW_LLD) porque o ld 2.41 quebra o TLS do runtime.
+  windows-exe:
+    name: Build Windows x64 executable (OFS)
+    runs-on: ubuntu-24.04
     env:
       TBX_BUILD_NUMBER: ${{ github.run_number }}
+      OFS: ${{ github.workspace }}/_ofs/selfhost/ofs
+      OFS_SOURCE: ${{ github.workspace }}/_ofs/ofs
+      OFS_STDLIB_PATH: ${{ github.workspace }}/_ofs/ofs/stdlib
+      OFS_SEMI: "off"
+      TBX_MINGW_LLD: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Samwns/Obsidian-Fault-Script
+          ref: ${{ vars.OFS_REF || 'main' }}
+          path: _ofs
+      - name: Install clang, lld and mingw-w64
+        run: sudo apt-get update && sudo apt-get install -y clang llvm lld mingw-w64
+      - name: Build OFS
+        run: bash scripts/install-ofs.sh _ofs
+      - name: Build TBX-Translator.exe
+        run: bash scripts/build-ofs-app.sh windows release/TBX-Translator.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tbx-windows-exe
+          path: release/TBX-Translator.exe
+
+  windows:
+    name: Build Windows x64
+    needs: [windows-exe]
+    runs-on: windows-latest
     defaults:
       run:
         shell: msys2 {0}
@@ -73,23 +114,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+      - uses: actions/download-artifact@v4
+        with:
+          name: tbx-windows-exe
+          path: release
       - uses: msys2/setup-msys2@v2
-        id: msys2
         with:
           msystem: MINGW64
           update: true
           install: >-
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-rust
-            mingw-w64-x86_64-gtk4
             zip
       - name: Create Windows installer
-        env:
-          TBX_MSYS_BASH: ${{ steps.msys2.outputs.msys2-location }}\usr\bin\bash.exe
         run: |
           export PATH="/mingw64/bin:$PATH"
-          cargo package-windows
+          bash scripts/package-windows.sh
       - uses: actions/upload-artifact@v4
         with:
           name: TBX-Translator-Windows-x64
@@ -108,6 +146,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          pattern: TBX-Translator-*
           path: release-artifacts
       - name: Generate release and Discord messages
         run: |

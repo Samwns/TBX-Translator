@@ -55,5 +55,7 @@
   "verificacao_automatica": "Թարմացումները և նորությունները ավտոմատ կերպով ստուգվում են գործարկման պահին:",
   "voltar": "Ետ",
   "changelog_vazio": "Այս տարբերակը չունի փոփոխությունների նկարագրություն։",
-  "efeitos_sonoros": "Միացնել ինտերֆեյսի ձայները և ծանուցումները"
+  "efeitos_sonoros": "Միացնել ինտերֆեյսի ձայները և ծանուցումները",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

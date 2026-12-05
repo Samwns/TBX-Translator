@@ -55,5 +55,7 @@
   "verificacao_automatica": "Päivitykset ja uutiset tarkistetaan automaattisesti käynnistyksen yhteydessä.",
   "voltar": "Takaisin",
   "changelog_vazio": "Tässä versiossa ei ole kuvausta muutoksista.",
-  "efeitos_sonoros": "Ota käyttöliittymääänet ja ilmoitukset käyttöön"
+  "efeitos_sonoros": "Ota käyttöliittymääänet ja ilmoitukset käyttöön",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

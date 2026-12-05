@@ -55,5 +55,7 @@
   "verificacao_automatica": "ການອັບເດດ ແລະຂ່າວຈະຖືກກວດສອບໂດຍອັດຕະໂນມັດໃນເວລາເປີດຕົວ.",
   "voltar": "ກັບຄືນ",
   "changelog_vazio": "ສະບັບນີ້ບໍ່ມີຄໍາອະທິບາຍກ່ຽວກັບການປ່ຽນແປງ.",
-  "efeitos_sonoros": "ເປີດໃຊ້ສຽງ ແລະການແຈ້ງເຕືອນໃນການໂຕ້ຕອບ"
+  "efeitos_sonoros": "ເປີດໃຊ້ສຽງ ແລະການແຈ້ງເຕືອນໃນການໂຕ້ຕອບ",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

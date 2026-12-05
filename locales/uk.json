@@ -55,5 +55,7 @@
   "verificacao_automatica": "Оновлення та новини автоматично перевіряються під час запуску.",
   "voltar": "Назад",
   "changelog_vazio": "Ця версія не має опису змін.",
-  "efeitos_sonoros": "Увімкнути звуки і сповіщення інтерфейсу"
+  "efeitos_sonoros": "Увімкнути звуки і сповіщення інтерфейсу",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

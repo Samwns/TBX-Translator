@@ -55,5 +55,7 @@
   "verificacao_automatica": "Përditësimet dhe lajmet kontrollohen automatikisht në fillim.",
   "voltar": "Kthehu",
   "changelog_vazio": "Ky version nuk ka një përshkrim të ndryshimeve.",
-  "efeitos_sonoros": "Aktivizo tingujt dhe njoftimet e ndërfaqes"
+  "efeitos_sonoros": "Aktivizo tingujt dhe njoftimet e ndërfaqes",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

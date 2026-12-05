@@ -55,5 +55,7 @@
   "verificacao_automatica": "Mizajou ak nouvèl yo tcheke otomatikman nan lansman.",
   "voltar": "Retounen",
   "changelog_vazio": "Vèsyon sa a pa gen yon deskripsyon chanjman yo.",
-  "efeitos_sonoros": "Pèmèt son koòdone ak notifikasyon"
+  "efeitos_sonoros": "Pèmèt son koòdone ak notifikasyon",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

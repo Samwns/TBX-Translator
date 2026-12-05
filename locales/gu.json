@@ -55,5 +55,7 @@
   "verificacao_automatica": "અપડેટ્સ અને સમાચારો લોન્ચ સમયે આપમેળે તપાસવામાં આવે છે.",
   "voltar": "પાછળ",
   "changelog_vazio": "આ સંસ્કરણમાં ફેરફારોનું વર્ણન નથી.",
-  "efeitos_sonoros": "ઈન્ટરફેસ અવાજો અને સૂચનાઓ સક્ષમ કરો"
+  "efeitos_sonoros": "ઈન્ટરફેસ અવાજો અને સૂચનાઓ સક્ષમ કરો",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

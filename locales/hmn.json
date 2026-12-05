@@ -55,5 +55,7 @@
   "verificacao_automatica": "Kev hloov tshiab thiab xov xwm tau raug kuaj xyuas thaum tso tawm.",
   "voltar": "Rov qab",
   "changelog_vazio": "Qhov no version tsis muaj kev piav qhia txog kev hloov pauv.",
-  "efeitos_sonoros": "Qhib lub suab thiab cov ntawv ceeb toom interface"
+  "efeitos_sonoros": "Qhib lub suab thiab cov ntawv ceeb toom interface",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

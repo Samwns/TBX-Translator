@@ -55,5 +55,7 @@
   "verificacao_automatica": "עדכונים וחדשות נבדקים אוטומטית בעת ההשקה.",
   "voltar": "חזרה",
   "changelog_vazio": "לגרסה זו אין תיאור של שינויים.",
-  "efeitos_sonoros": "אפשר צלילים והתראות ממשק"
+  "efeitos_sonoros": "אפשר צלילים והתראות ממשק",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

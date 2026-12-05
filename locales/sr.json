@@ -55,5 +55,7 @@
   "verificacao_automatica": "Ажурирања и вести се аутоматски проверавају при покретању.",
   "voltar": "Назад",
   "changelog_vazio": "Ова верзија нема опис промена.",
-  "efeitos_sonoros": "Омогућите звукове и обавештења интерфејса"
+  "efeitos_sonoros": "Омогућите звукове и обавештења интерфејса",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

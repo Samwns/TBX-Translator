@@ -55,5 +55,7 @@
   "verificacao_automatica": "启动时会自动检查更新和新闻。",
   "voltar": "返回",
   "changelog_vazio": "此版本没有更改说明。",
-  "efeitos_sonoros": "启用界面声音和通知"
+  "efeitos_sonoros": "启用界面声音和通知",
+  "criar_patch": "创建补丁",
+  "inj_trad": "注入翻译"
 }

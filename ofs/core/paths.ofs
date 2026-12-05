@@ -13,6 +13,7 @@
 //
 attach {process}
 attach {fs}
+attach {F:sistema.ofs}
 
 namespace paths {
     // remove quebras de linha e espacos das pontas
@@ -25,10 +26,24 @@ namespace paths {
         return ofs_str_substr(s, a, b - a);
     }
 
-    // Raiz do aplicativo: TBX_RAIZ, ou o diretorio atual.
+    forge _raiz_exe: obsidian = "-";
+
+    // Raiz do aplicativo (como o app_root do Rust): TBX_RAIZ; senao a pasta do executavel, se
+    // ela tiver assets/ ou unity_static_extractor/ (app instalado); senao o diretorio atual.
     vein app_root() -> obsidian {
         forge r = env.get("TBX_RAIZ");
         if (ofs_str_len(r) > 0) { return r; }
+        if (_raiz_exe == "-") {
+            _raiz_exe = "";
+            forge exe = sistema.exe();
+            forge i = ofs_str_len(exe) - 1;
+            while (i >= 0 && ofs_str_char_at_known(exe, i) != 47 && ofs_str_char_at_known(exe, i) != 92) { i--; }
+            if (i > 0) {
+                forge d = ofs_str_substr(exe, 0, i);
+                if (fs.is_dir(d + "/assets") || fs.is_dir(d + "/unity_static_extractor")) { _raiz_exe = d; }
+            }
+        }
+        if (ofs_str_len(_raiz_exe) > 0) { return _raiz_exe; }
         forge p = fs.cwd();
         if (ofs_str_len(p) == 0) { return "."; }
         return p;

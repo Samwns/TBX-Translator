@@ -55,5 +55,7 @@
   "verificacao_automatica": "A frissítések és hírek indításkor automatikusan ellenőrzésre kerülnek.",
   "voltar": "Vissza",
   "changelog_vazio": "Ez a verzió nem tartalmazza a változások leírását.",
-  "efeitos_sonoros": "Engedélyezze a felület hangjait és értesítéseit"
+  "efeitos_sonoros": "Engedélyezze a felület hangjait és értesítéseit",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

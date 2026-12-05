@@ -55,5 +55,7 @@
   "verificacao_automatica": "Ĝisdatigoj kaj novaĵoj estas aŭtomate kontrolitaj ĉe lanĉo.",
   "voltar": "Reen",
   "changelog_vazio": "Ĉi tiu versio ne havas priskribon de ŝanĝoj.",
-  "efeitos_sonoros": "Ebligu interfacajn sonojn kaj sciigojn"
+  "efeitos_sonoros": "Ebligu interfacajn sonojn kaj sciigojn",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

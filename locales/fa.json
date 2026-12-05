@@ -55,5 +55,7 @@
   "verificacao_automatica": "به روز رسانی ها و اخبار به طور خودکار در راه اندازی بررسی می شود.",
   "voltar": "برگشت",
   "changelog_vazio": "این نسخه شرحی از تغییرات ندارد.",
-  "efeitos_sonoros": "صداها و اعلان‌های رابط را فعال کنید"
+  "efeitos_sonoros": "صداها و اعلان‌های رابط را فعال کنید",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "Aġġornamenti u aħbarijiet huma kkontrollati awtomatikament mat-tnedija.",
   "voltar": "Lura",
   "changelog_vazio": "Din il-verżjoni m'għandhiex deskrizzjoni tal-bidliet.",
-  "efeitos_sonoros": "Ippermetti ħsejjes u notifiki tal-interface"
+  "efeitos_sonoros": "Ippermetti ħsejjes u notifiki tal-interface",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

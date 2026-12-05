@@ -55,5 +55,7 @@
   "verificacao_automatica": "Updates und Neuigkeiten werden beim Start automatisch überprüft.",
   "voltar": "Zurück",
   "changelog_vazio": "Diese Version enthält keine Beschreibung der Änderungen.",
-  "efeitos_sonoros": "Aktivieren Sie Schnittstellensounds und Benachrichtigungen"
+  "efeitos_sonoros": "Aktivieren Sie Schnittstellensounds und Benachrichtigungen",
+  "criar_patch": "Patch erstellen",
+  "inj_trad": "ÜBERSETZUNG INJIZIEREN"
 }

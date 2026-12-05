@@ -55,5 +55,7 @@
   "verificacao_automatica": "Zvigadziriso uye nhau zvinotariswa otomatiki pakuvhurwa.",
   "voltar": "Back",
   "changelog_vazio": "Shanduro iyi haina tsananguro yekuchinja.",
-  "efeitos_sonoros": "Gonesa manzwi uye zviziviso zve interface"
+  "efeitos_sonoros": "Gonesa manzwi uye zviziviso zve interface",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

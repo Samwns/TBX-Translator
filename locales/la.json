@@ -55,5 +55,7 @@
   "verificacao_automatica": "Updates et nuntios automatice ad launch sedantur.",
   "voltar": "Back",
   "changelog_vazio": "Haec versio descriptionem mutationum non habet.",
-  "efeitos_sonoros": "Enable interface sounds and notifications"
+  "efeitos_sonoros": "Enable interface sounds and notifications",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

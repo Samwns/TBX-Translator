@@ -55,5 +55,7 @@
   "verificacao_automatica": "アップデートとニュースは起動時に自動的にチェックされます。",
   "voltar": "戻る",
   "changelog_vazio": "このバージョンには変更点の説明がありません。",
-  "efeitos_sonoros": "インターフェイスのサウンドと通知を有効にする"
+  "efeitos_sonoros": "インターフェイスのサウンドと通知を有効にする",
+  "criar_patch": "パッチ作成",
+  "inj_trad": "翻訳を注入"
 }

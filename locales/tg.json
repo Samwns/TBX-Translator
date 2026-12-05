@@ -55,5 +55,7 @@
   "verificacao_automatica": "Навсозиҳо ва хабарҳо ҳангоми оғозёбӣ ба таври худкор тафтиш карда мешаванд.",
   "voltar": "Бозгашт",
   "changelog_vazio": "Ин версия тавсифи тағиротро надорад.",
-  "efeitos_sonoros": "Овозҳо ва огоҳиҳои интерфейсро фаъол созед"
+  "efeitos_sonoros": "Овозҳо ва огоҳиҳои интерфейсро фаъол созед",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

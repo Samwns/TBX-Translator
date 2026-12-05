@@ -55,5 +55,7 @@
   "verificacao_automatica": "Οι ενημερώσεις και τα νέα ελέγχονται αυτόματα κατά την εκκίνηση.",
   "voltar": "Πίσω",
   "changelog_vazio": "Αυτή η έκδοση δεν έχει περιγραφή αλλαγών.",
-  "efeitos_sonoros": "Ενεργοποίηση ήχων και ειδοποιήσεων διεπαφής"
+  "efeitos_sonoros": "Ενεργοποίηση ήχων και ειδοποιήσεων διεπαφής",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

@@ -55,5 +55,7 @@
   "verificacao_automatica": "Atjauninājumi un jaunumi tiek automātiski pārbaudīti palaišanas laikā.",
   "voltar": "Atpakaļ",
   "changelog_vazio": "Šajā versijā nav izmaiņu apraksta.",
-  "efeitos_sonoros": "Iespējot interfeisa skaņas un paziņojumus"
+  "efeitos_sonoros": "Iespējot interfeisa skaņas un paziņojumus",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

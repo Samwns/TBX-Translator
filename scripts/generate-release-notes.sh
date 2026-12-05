@@ -2,7 +2,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-$(sed -nE 's/^version = "([^"]+)"/\1/p' "$PROJECT_DIR/Cargo.toml" | head -n 1)}"
+VERSION="${1:-$(sed -nE 's/.*forge VERSAO: obsidian = "([^"]+)".*/\1/p' "$PROJECT_DIR/ofs/core/updater.ofs" | head -n 1)}"
 VERSION="${VERSION#v}"
 VERSION="${VERSION%%-*}"
 BUILD_NUMBER="${2:?Informe o número do build como segundo argumento.}"

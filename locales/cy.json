@@ -55,5 +55,7 @@
   "verificacao_automatica": "Mae diweddariadau a newyddion yn cael eu gwirio'n awtomatig wrth eu lansio.",
   "voltar": "Yn ôl",
   "changelog_vazio": "Nid oes gan y fersiwn hon ddisgrifiad o newidiadau.",
-  "efeitos_sonoros": "Galluogi synau rhyngwyneb a hysbysiadau"
+  "efeitos_sonoros": "Galluogi synau rhyngwyneb a hysbysiadau",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

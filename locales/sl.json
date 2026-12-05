@@ -55,5 +55,7 @@
   "verificacao_automatica": "Posodobitve in novice se samodejno preverijo ob zagonu.",
   "voltar": "Nazaj",
   "changelog_vazio": "Ta različica nima opisa sprememb.",
-  "efeitos_sonoros": "Omogoči zvoke vmesnika in obvestila"
+  "efeitos_sonoros": "Omogoči zvoke vmesnika in obvestila",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

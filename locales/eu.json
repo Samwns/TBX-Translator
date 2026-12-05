@@ -55,5 +55,7 @@
   "verificacao_automatica": "Eguneraketak eta albisteak automatikoki egiaztatzen dira abiaraztean.",
   "voltar": "Itzuli",
   "changelog_vazio": "Bertsio honek ez du aldaketen deskribapenik.",
-  "efeitos_sonoros": "Gaitu interfazearen soinuak eta jakinarazpenak"
+  "efeitos_sonoros": "Gaitu interfazearen soinuak eta jakinarazpenak",
+  "criar_patch": "Create Patch",
+  "inj_trad": "INJECT TRANSLATION"
 }

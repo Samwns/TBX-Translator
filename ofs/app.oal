@@ -1384,6 +1384,8 @@ screen principal pad=12 gap=0
             if app.upd_tem_nova()
               row
                 button.baixar app.L("baixar_instalar_reiniciar") enabled=app.pode_atualizar() -> app.baixar_atualizacao
+              if app.upd_baixando_on()
+                progress bar permil=0 text=app.upd_status_texto()
               if app.alguma_rodando()
                 text.amarelo_peq app.L("aguarde_traducoes")
             else
