@@ -1,0 +1,182 @@
+// TBX Translator (OFS) - instalacao do BepInEx 5 + plugin TBX_Injector (Unity Mono).
+// Porte de src/bepinex_installer.rs.
+//
+// Desvios:
+//   - include_bytes! nao existe em OFS: TBX_Injector.dll e NotoSansJP.ttf sao
+//     COPIADOS do disco (TBX_Translator/TBX_Injector/bin/Release/netstandard2.0/
+//     TBX_Injector.dll e assets/NotoSansJP.ttf, a partir da raiz do app).
+//     Esses dois arquivos precisam estar la quando o app roda.
+//   - download e extracao: `curl` e `unzip` (process), como o gdre/repak.
+//   - font_config.json e escrito como texto (mesma formatacao do serde pretty).
+//   - tx: tarefas.* com `motor`; erros sao throw.
+//   - A pasta de saida vem de unity_extractor.output_folder (como no Rust).
+
+attach {process}
+attach {fs}
+attach {zip}
+attach {xenolith}
+attach {utf8}
+attach {F:tarefas.ofs}
+attach {F:paths.ofs}
+attach {F:unity_extractor.ofs}
+
+namespace bepinex_installer {
+
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && (ofs_str_char_at(s, a) == 10 || ofs_str_char_at(s, a) == 13 || ofs_str_char_at(s, a) == 32)) { a++ }
+        forge b = n
+        while (b > a && (ofs_str_char_at(s, b - 1) == 10 || ofs_str_char_at(s, b - 1) == 13 || ofs_str_char_at(s, b - 1) == 32)) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    // ultimo segmento da URL (url.split('/').last())
+    vein _nome_url(url: obsidian) -> obsidian {
+        forge n = ofs_str_len(url)
+        forge i = n - 1
+        while (i >= 0) {
+            if (ofs_str_char_at(url, i) == 47) { return ofs_str_substr(url, i + 1, n - i - 1) }
+            i--
+        }
+        return url
+    }
+
+    // copia um arquivo (cp); throw com a mensagem se falhar
+    vein _copia(src: obsidian, dst: obsidian, msg: obsidian) -> void {
+        if (!fs.copy(src, dst)) { throw msg }
+    }
+
+    // tamanho de um arquivo (0 se nao existir)
+    vein _tamanho(p: obsidian) -> stone {
+        if (!paths.eh_arquivo(p)) { return 0 }
+        return xen_size(p)
+    }
+
+    // baixa o zip (curl) e extrai na pasta do jogo (unzip -o)
+    vein _baixa_extrai(url: obsidian, dest_dir: obsidian, motor: stone) -> void {
+        tarefas.log(motor, "Baixando: " + _nome_url(url))
+        forge zip_path = dest_dir + "/.tbx_bepinex_download.zip"
+        forge r = process.run("curl", ["-fsSL", "-A", "TBX-Translator/1.0", "-o", zip_path, url])
+        if (r.exit_code != 0) { throw "Falha no download: curl retornou " + ofs_stone_to_obsidian(r.exit_code) }
+        tarefas.log(motor, "Extraindo arquivos...")
+        forge abriu = zip.open(zip_path)
+        if (!abriu) { paths.remover_arquivo(zip_path); throw "Erro lendo ZIP: " + zip.last_error }
+        forge n = zip.extract_all(dest_dir)
+        forge erro = zip.last_error
+        zip.close()
+        paths.remover_arquivo(zip_path)
+        if (n < 0) { throw "Erro lendo ZIP: " + erro }
+    }
+
+    vein install_dynamic_translation(executable: obsidian, translation_folder: obsidian, target_lang: obsidian, backend: obsidian, usar_bepinex_6: bool, substituir_todas_fontes_unity: bool, motor: stone) -> void {
+        if (!ofs_str_eq(backend, "Mono")) {
+            throw "A injeção dinâmica TBX atual suporta somente Unity Mono. Jogos IL2CPP precisam do plugin IL2CPP próprio; use a injeção nativa por enquanto."
+        }
+        if (usar_bepinex_6) {
+            tarefas.log(motor, "[Aviso] BepInEx 6 foi solicitado, mas TBX_Injector.dll é compatível com BepInEx 5. Instalando BepInEx 5 para evitar uma instalação que não carrega o mod.")
+        }
+        tarefas.log(motor, "Iniciando Instalação Dinâmica BepInEx 5.4.23.5 (" + backend + ")")
+
+        forge game_dir = paths.pai(executable)
+        forge out_dir = unity_extractor.output_folder(executable, translation_folder, target_lang)
+        forge translated_json = out_dir + "/translated_texts.json"
+        if (!paths.eh_arquivo(translated_json)) {
+            throw "JSON de tradução não encontrado! Realize a extração/tradução primeiro."
+        }
+
+        _baixa_extrai("https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.5/BepInEx_win_x64_5.4.23.5.zip", game_dir, motor)
+
+        // plugin TBX_Injector (copiado do disco; ver cabecalho)
+        forge plugins_dir = game_dir + "/BepInEx/plugins"
+        paths.criar_pasta(plugins_dir)
+        tarefas.log(motor, "Injetando Mod TBX_Injector nativo...")
+        _copia(paths.junto("TBX_Injector/bin/Release/netstandard2.0/TBX_Injector.dll"), plugins_dir + "/TBX_Injector.dll", "Erro ao copiar TBX_Injector.dll")
+
+        forge bepinex_dir = game_dir + "/BepInEx"
+        forge config_dir = bepinex_dir + "/config"
+        paths.criar_pasta(config_dir)
+        forge bepinex_cfg = config_dir + "/BepInEx.cfg"
+
+        // fonte de fallback: instala a padrao se nao houver uma valida
+        forge tbx_config_dir = config_dir + "/TBX_Injector"
+        paths.criar_pasta(tbx_config_dir)
+        forge custom_font = tbx_config_dir + "/custom_font_bundle"
+        if (paths.eh_arquivo(custom_font) && _tamanho(custom_font) == 0) {
+            paths.remover_arquivo(custom_font)
+            tarefas.log(motor, "[Aviso] Removido custom_font_bundle vazio; ele não contém uma fonte utilizável.")
+        }
+        forge fallback_font = tbx_config_dir + "/fallback_font.ttf"
+        if (!paths.eh_arquivo(fallback_font) || _tamanho(fallback_font) == 0) {
+            _copia(paths.junto("assets/NotoSansJP.ttf"), fallback_font, "Erro ao instalar fallback_font.ttf")
+            tarefas.log(motor, "Fonte universal TTF instalada. O plugin a converterá para TMP em tempo de execução.")
+        } else {
+            tarefas.log(motor, "Usando fallback_font.ttf já selecionada pelo usuário.")
+        }
+
+        // font_config.json (formatacao do serde pretty)
+        forge translation_cfg_dir = bepinex_dir + "/Translation"
+        paths.criar_pasta(translation_cfg_dir)
+        forge subst = "false"
+        if (substituir_todas_fontes_unity) { subst = "true" }
+        forge font_cfg = "{\n  \"fallbackFontName\": \"Noto Sans\",\n  \"fontSizeMultiplier\": 1.0,\n  \"fontSizeOffset\": 0,\n  \"replaceAllFonts\": " + subst + "\n}"
+        fs.write(translation_cfg_dir + "/font_config.json", font_cfg)
+
+        // BepInEx.cfg: liga o console do BepInEx
+        if (!paths.eh_arquivo(bepinex_cfg)) {
+            fs.write(bepinex_cfg, "[Logging.Console]\nEnabled = true\n")
+        } else {
+            forge cfg = fs.read(bepinex_cfg)
+            if (!ofs_str_contains(cfg, "[Logging.Console]")) {
+                fs.write(bepinex_cfg, cfg + "\n[Logging.Console]\nEnabled = true\n")
+            } else {
+                fs.write(bepinex_cfg, _replace_todos(cfg, "Enabled = false", "Enabled = true"))
+            }
+        }
+
+        // traducao para o BepInEx
+        forge trans_dir = bepinex_dir + "/Translation/" + target_lang + "/Text"
+        paths.criar_pasta(trans_dir)
+        if (paths.eh_arquivo(translated_json)) {
+            _copia(translated_json, trans_dir + "/translated_texts.json", "Erro ao copiar translated_texts.json")
+        }
+
+        tarefas.log(motor, "Instalação do Mod TBX Concluída! Inicie o jogo normalmente.")
+        if (ofs_str_contains(utf8.lower(executable), ".exe")) {
+            tarefas.log(motor, "")
+            tarefas.log(motor, "[IMPORTANTE LINUX/PROTON] Como você está rodando um jogo de Windows no Linux,")
+            tarefas.log(motor, "você PRECISA configurar o override do winhttp para o BepInEx iniciar!")
+            tarefas.log(motor, "Na Steam, vá em Propriedades -> Opções de Inicialização e coloque:")
+            tarefas.log(motor, "WINEDLLOVERRIDES=\"winhttp=n,b\" %command%")
+        }
+        tarefas.fim(motor, "Mod Dinâmico Instalado!")
+    }
+
+    vein _replace_todos(s: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        if (ofs_str_len(de) == 0) { return s }
+        forge out = ""
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(de)
+        forge pos = 0
+        forge k = _find(s, de, 0)
+        while (k >= 0) {
+            out = out + ofs_str_substr(s, pos, k - pos) + para
+            pos = k + m
+            k = _find(s, de, pos)
+        }
+        return out + ofs_str_substr(s, pos, n - pos)
+    }
+
+    vein _find(s: obsidian, sub: obsidian, desde: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(sub)
+        forge i = desde
+        while (i + m <= n) {
+            forge j = 0
+            while (j < m && ofs_str_char_at(s, i + j) == ofs_str_char_at(sub, j)) { j++ }
+            if (j == m) { return i }
+            i++
+        }
+        return -1
+    }
+}

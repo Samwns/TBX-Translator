@@ -1,0 +1,1228 @@
+// TBX Translator (OFS) - motores de traducao, idiomas, cache e divisao do texto.
+// Porte de src/api.rs (os 5 provedores: Google gtx, Google dict-chrome-ex,
+// MyMemory, LibreTranslate e DeepL Free).
+//
+// Notas de porte (ver CONTRATO.md, secao MOTORES):
+//   - Result<T, String> vira `throw "mensagem"`; quem chama usa tremor/catch.
+//   - Option<String> vira "" quando None.
+//   - Regex do Rust (find_next_markup) foi reescrita a mao (ver _fim_markup),
+//     com as mesmas alternativas e a mesma ordem (leftmost-first).
+//   - `\b` e `char::is_whitespace` foram aproximados: bytes >= 128 contam como
+//     letra (\w) e so o ASCII e tratado como espaco. Espacos Unicode raros
+//     (U+00A0, U+3000) nao sao tratados como espaco.
+//   - Todo pedido HTTP passa por _http_trava: o `tls` da stdlib guarda o
+//     tamanho da ultima resposta num global (tls.last_len), entao dois pedidos
+//     HTTPS ao mesmo tempo corrompem a leitura. Na pratica, os pedidos saem um
+//     de cada vez (o limite de 4 do Rust vira 1 para o HTTP).
+//   - json.reset() esvazia o pool global do json: todo uso do json fica sob
+//     _json_trava, e o reset roda sempre dentro dela.
+//   - O cache usa textmap sob _cache_trava (o textmap e um pool global).
+
+attach {http}
+attach {json}
+attach {textmap}
+attach {conduit}
+attach {chrono}
+attach {utf8}
+attach {process}
+attach {strbuf}
+
+// --- estado global (compartilhado pelas plumes) ---
+// Regra do runtime: NADA de clasp/conduit/textmap na inicializacao de global
+// (derruba o programa no nativo). Tudo e criado em api.preparar(), que deve ser
+// chamada uma vez no inicio, antes de qualquer thread. Se nao foi chamada, as
+// funcoes publicas chamam _garantir_pronto() (seguro so se a primeira chamada
+// for feita antes de haver threads).
+forge _pronto: stone = 0
+forge _trava_g: Array<Clasp> = []      // 0 = cache, 1 = HTTP, 2 = JSON
+forge _cache_mapa: stone = -1          // textmap do cache (id)
+forge _limitador_arr: Array<Conduit<stone>> = []  // canal com 4 fichas
+forge _motor_ativo: stone = 0
+
+// limitador global de requisicoes: 4 fichas no canal (recv = pega, send = devolve)
+vein _criar_limitador_api() -> Conduit<stone> {
+    forge c: Conduit<stone> = conduit.new<stone>(4)
+    forge i = 0
+    while (i < 4) {
+        c.send(1)
+        i++
+    }
+    return c
+}
+
+vein _pega_ficha() -> void {
+    if (_pronto == 0) { api.preparar() }
+    forge lim = ofs_array_get(_limitador_arr, 0)
+    lim.recv()
+}
+
+vein _devolve_ficha() -> void {
+    forge lim = ofs_array_get(_limitador_arr, 0)
+    lim.send(1)
+}
+
+monolith ApiTrecho {
+    ini: stone
+    fim: stone
+}
+
+monolith ApiPacote {
+    indice: stone
+    mascarado: obsidian
+    esq: obsidian
+    dir: obsidian
+    tok: Array<obsidian>
+    val: Array<obsidian>
+}
+
+// contexto compartilhado do lote concorrente (passado por referencia as plumes)
+monolith ApiLote {
+    trava: Array<Clasp>
+    itens: Array<ApiPacote>
+    grupos: Array<Array<stone>>
+    resultados: Array<obsidian>
+    feito: Array<stone>
+    proximo: Array<stone>
+    erro: Array<obsidian>
+    de: obsidian
+    para: obsidian
+    pivo: bool
+    tags: Array<obsidian>
+    concorrencia: stone
+}
+
+// --- constantes (ApiEngine) ---
+// Os nomes Rust viram constantes no namespace api.
+// GOOGLE_LEGACY (0) = gtx; GOOGLE_V2 (1) = dict-chrome-ex; MYMEMORY (2);
+// LIBRETRANSLATE (3); DEEPL_FREE (4).
+
+namespace api {
+    const GOOGLE_LEGACY: stone = 0
+    const GOOGLE_V2: stone = 1
+    const MYMEMORY: stone = 2
+    const LIBRETRANSLATE: stone = 3
+    const DEEPL_FREE: stone = 4
+
+    const MAX_ENCODED_TEXT_LEN: stone = 1800
+    const PACK_MAX_ITEMS: stone = 16
+    const PACK_MAX_ENCODED_LEN: stone = 1500
+    const PACK_SEPARATOR: obsidian = "\n⟦TBXITEM⟧\n"
+    const ERRO_LOTE_LIMITE: obsidian = "Lote excedeu o limite seguro da URL"
+    const ERRO_SEPARADORES: obsidian = "O serviço alterou os separadores do lote"
+    const ERRO_MARCADOR: obsidian = "O serviço alterou um marcador de formatação"
+
+    // ---------- estado e idioma ----------
+
+    // Cria travas, cache e limitador. Chamar uma vez no inicio do app.
+    vein preparar() -> void {
+        if (_pronto == 1) { return }
+        ofs_array_push(_trava_g, clasp.new())
+        ofs_array_push(_trava_g, clasp.new())
+        ofs_array_push(_trava_g, clasp.new())
+        _cache_mapa = textmap.new()
+        ofs_array_push(_limitador_arr, _criar_limitador_api())
+        _pronto = 1
+    }
+
+    vein _garantir_pronto() -> void {
+        if (_pronto == 0) { api.preparar() }
+    }
+
+    vein _trava_cache() -> Clasp {
+        return ofs_array_get(_trava_g, 0)
+    }
+
+    vein _trava_http() -> Clasp {
+        return ofs_array_get(_trava_g, 1)
+    }
+
+    vein _trava_json() -> Clasp {
+        return ofs_array_get(_trava_g, 2)
+    }
+
+
+    vein engine_from_config(valor: obsidian) -> stone {
+        forge v = _minusculas(valor)
+        if (ofs_str_contains(v, "mymemory")) { return MYMEMORY }
+        if (ofs_str_contains(v, "libre")) { return LIBRETRANSLATE }
+        if (ofs_str_contains(v, "deepl")) { return DEEPL_FREE }
+        // Google v2 casa ANTES do legado (os dois comecam com "google").
+        if (ofs_str_contains(v, "nova") || ofs_str_contains(v, "v2") || ofs_str_contains(v, "(nov") || ofs_str_contains(v, "new")) {
+            return GOOGLE_V2
+        }
+        return GOOGLE_LEGACY
+    }
+
+    vein engine_label(e: stone) -> obsidian {
+        if (e == GOOGLE_LEGACY) { return "API Google (legacy)" }
+        if (e == GOOGLE_V2) { return "API Google" }
+        if (e == MYMEMORY) { return "MyMemory" }
+        if (e == LIBRETRANSLATE) { return "LibreTranslate" }
+        return "DeepL Free"
+    }
+
+    vein set_active_engine(e: stone) -> void {
+        _motor_ativo = e
+    }
+
+    vein current_engine() -> stone {
+        return _motor_ativo
+    }
+
+    // ---------- utilitarios de texto (bytes) ----------
+
+    vein _minusculas(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge b = strbuf.create(n + 4)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (c >= 65 && c <= 90) { c = c + 32 }
+            strbuf.append_char(b, c)
+            i++
+        }
+        forge out = strbuf.to_obsidian(b)
+        strbuf.release(b)
+        return out
+    }
+
+    vein _aparar_ws(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && _is_ws(ofs_str_char_at(s, a))) { a++ }
+        forge b = n
+        while (b > a && _is_ws(ofs_str_char_at(s, b - 1))) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    vein _aparar_nl(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && ofs_str_char_at(s, a) == 10) { a++ }
+        forge b = n
+        while (b > a && ofs_str_char_at(s, b - 1) == 10) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    vein _vazio_ws(s: obsidian) -> bool {
+        return ofs_str_len(_aparar_ws(s)) == 0
+    }
+
+    vein _is_ws(c: stone) -> bool {
+        return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13
+    }
+
+    // delimitadores do split_for_translation: espaco ou . ! ? ; :
+    vein _is_delim(c: stone) -> bool {
+        return _is_ws(c) || c == 46 || c == 33 || c == 63 || c == 59 || c == 58
+    }
+
+    // \w aproximado: ASCII alnum, _ e qualquer byte >= 128 (letras Unicode)
+    vein _is_word(c: stone) -> bool {
+        return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+    }
+
+    // [A-Za-z0-9.]
+    vein _is_run(c: stone) -> bool {
+        return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 46
+    }
+
+    // [A-Za-z0-9_.]
+    vein _is_run2(c: stone) -> bool {
+        return _is_run(c) || c == 95
+    }
+
+    vein _is_digit(c: stone) -> bool {
+        return c >= 48 && c <= 57
+    }
+
+    // indice de `needle` em `s` a partir de `desde`, ou -1
+    vein _find(s: obsidian, needle: obsidian, desde: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(needle)
+        if (m == 0) { return desde }
+        forge i = desde
+        while (i + m <= n) {
+            forge j = 0
+            while (j < m && ofs_str_char_at(s, i + j) == ofs_str_char_at(needle, j)) { j++ }
+            if (j == m) { return i }
+            i++
+        }
+        return -1
+    }
+
+    // troca todas as ocorrencias de `de` por `para` (str::replace)
+    vein _replace_todos(s: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        if (ofs_str_len(de) == 0) { return s }
+        forge out = ""
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(de)
+        forge pos = 0
+        forge k = _find(s, de, 0)
+        while (k >= 0) {
+            out = out + ofs_str_substr(s, pos, k - pos) + para
+            pos = k + m
+            k = _find(s, de, pos)
+        }
+        out = out + ofs_str_substr(s, pos, n - pos)
+        return out
+    }
+
+    // divide `s` por `sep` (str::split), sem remover nada
+    vein _split_str(s: obsidian, sep: obsidian) -> Array<obsidian> {
+        forge partes: Array<obsidian> = []
+        forge m = ofs_str_len(sep)
+        forge n = ofs_str_len(s)
+        forge pos = 0
+        forge k = _find(s, sep, 0)
+        while (k >= 0) {
+            ofs_array_push(partes, ofs_str_substr(s, pos, k - pos))
+            pos = k + m
+            k = _find(s, sep, pos)
+        }
+        ofs_array_push(partes, ofs_str_substr(s, pos, n - pos))
+        return partes
+    }
+
+    // ---------- codificacao de URL (urlencoding::encode) ----------
+
+    vein _nao_reservado(c: stone) -> bool {
+        return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46 || c == 126
+    }
+
+    vein _enc(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge b = strbuf.create(n + 16)
+        forge hex = "0123456789ABCDEF"
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (_nao_reservado(c)) {
+                strbuf.append_char(b, c)
+            } else {
+                strbuf.append_char(b, 37)
+                strbuf.append_char(b, ofs_str_char_at(hex, c / 16))
+                strbuf.append_char(b, ofs_str_char_at(hex, c % 16))
+            }
+            i++
+        }
+        forge out = strbuf.to_obsidian(b)
+        strbuf.release(b)
+        return out
+    }
+
+    // tamanho do texto codificado, sem codificar de fato (a codificacao e por byte)
+    vein _enc_len(s: obsidian) -> stone {
+        forge n = ofs_str_len(s)
+        forge total = 0
+        forge i = 0
+        while (i < n) {
+            if (_nao_reservado(ofs_str_char_at(s, i))) { total += 1 } else { total += 3 }
+            i++
+        }
+        return total
+    }
+
+    // ---------- divisao de texto grande (split_for_translation) ----------
+
+    // fim (exclusivo) da unidade que comeca em `ini`: ate depois do proximo delimitador
+    vein _fim_unidade(s: obsidian, ini: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge i = ini
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            i++
+            if (_is_delim(c)) { return i }
+        }
+        return n
+    }
+
+    // divide uma unidade grande caractere a caractere (sem cortar UTF-8)
+    vein _split_oversized_unit(unidade: obsidian) -> Array<obsidian> {
+        forge partes: Array<obsidian> = []
+        forge n = ofs_str_len(unidade)
+        forge ini = 0
+        forge enc_atual = 0
+        forge i = 0
+        while (i < n) {
+            forge j = utf8.next(unidade, i)
+            if (j <= i) { j = i + 1 }
+            forge enc_ch = _enc_len(ofs_str_substr(unidade, i, j - i))
+            if (i > ini && enc_atual + enc_ch > MAX_ENCODED_TEXT_LEN) {
+                ofs_array_push(partes, ofs_str_substr(unidade, ini, i - ini))
+                ini = i
+                enc_atual = 0
+            }
+            enc_atual += enc_ch
+            i = j
+        }
+        if (n > ini) { ofs_array_push(partes, ofs_str_substr(unidade, ini, n - ini)) }
+        return partes
+    }
+
+    // divide so quando preciso, preservando cada caractere e prefere limites de frase/palavra
+    vein split_for_translation(texto: obsidian) -> Array<obsidian> {
+        forge partes: Array<obsidian> = []
+        if (_enc_len(texto) <= MAX_ENCODED_TEXT_LEN) {
+            ofs_array_push(partes, texto)
+            return partes
+        }
+        forge n = ofs_str_len(texto)
+        // o "atual" e a faixa texto[cur_ini..cur_fim]; vazio quando cur_fim == cur_ini
+        forge cur_ini = 0
+        forge cur_fim = 0
+        forge cur_enc = 0
+        forge u_ini = 0
+        while (u_ini < n) {
+            forge u_fim = _fim_unidade(texto, u_ini)
+            forge unidade = ofs_str_substr(texto, u_ini, u_fim - u_ini)
+            forge ue = _enc_len(unidade)
+            if (ue > MAX_ENCODED_TEXT_LEN) {
+                if (cur_fim > cur_ini) { ofs_array_push(partes, ofs_str_substr(texto, cur_ini, cur_fim - cur_ini)) }
+                cur_ini = u_fim
+                cur_fim = u_fim
+                cur_enc = 0
+                forge sub = _split_oversized_unit(unidade)
+                forge k = 0
+                while (k < ofs_array_len(sub)) {
+                    ofs_array_push(partes, ofs_array_get(sub, k))
+                    k++
+                }
+                u_ini = u_fim
+                continue
+            }
+            if (cur_fim > cur_ini && cur_enc + ue > MAX_ENCODED_TEXT_LEN) {
+                ofs_array_push(partes, ofs_str_substr(texto, cur_ini, cur_fim - cur_ini))
+                cur_ini = u_ini
+                cur_fim = u_ini
+                cur_enc = 0
+            }
+            if (cur_fim == cur_ini) { cur_ini = u_ini }
+            cur_fim = u_fim
+            cur_enc += ue
+            u_ini = u_fim
+        }
+        if (cur_fim > cur_ini) { ofs_array_push(partes, ofs_str_substr(texto, cur_ini, cur_fim - cur_ini)) }
+        return partes
+    }
+
+    // ---------- marcacoes (find_next_markup, reescrito a mao do regex) ----------
+    // As alternativas, na ordem do regex original:
+    //   \[[^\]]*\](?::\s*)?   |  \{[^}]*\}(?::\s*)?  |  <[^>]*>(?:/)?
+    //   %\([^)]+\)[sdf]       |  %[sdf]
+    //   \b[A-Za-z0-9.]*_[A-Za-z0-9_.]*(?:\s*\(\d+\))?
+    // Devolve o fim (exclusivo) do casamento que comeca em `i`, ou -1.
+
+    vein _limite(s: obsidian, i: stone) -> bool {
+        forge n = ofs_str_len(s)
+        forge a = i > 0 && _is_word(ofs_str_char_at(s, i - 1))
+        forge b = i < n && _is_word(ofs_str_char_at(s, i))
+        if (a) { return !b }
+        return b
+    }
+
+    vein _sdf(c: stone) -> bool {
+        return c == 115 || c == 100 || c == 102
+    }
+
+    // (?::\s*)? depois de um fecha-colchete/chave
+    vein _fim_dois_pontos(s: obsidian, j: stone) -> stone {
+        forge n = ofs_str_len(s)
+        if (j < n && ofs_str_char_at(s, j) == 58) {
+            forge k = j + 1
+            while (k < n && _is_ws(ofs_str_char_at(s, k))) { k++ }
+            return k
+        }
+        return j
+    }
+
+    vein _fim_markup(s: obsidian, i: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge c = ofs_str_char_at(s, i)
+        if (c == 91 || c == 123) {
+            forge fecha = 93
+            if (c == 123) { fecha = 125 }
+            forge j = i + 1
+            while (j < n && ofs_str_char_at(s, j) != fecha) { j++ }
+            if (j < n) { return _fim_dois_pontos(s, j + 1) }
+            return -1
+        }
+        if (c == 60) {
+            forge j = i + 1
+            while (j < n && ofs_str_char_at(s, j) != 62) { j++ }
+            if (j >= n) { return -1 }
+            forge fim = j + 1
+            if (fim < n && ofs_str_char_at(s, fim) == 47) { fim++ }
+            return fim
+        }
+        if (c == 37) {
+            if (i + 1 < n && ofs_str_char_at(s, i + 1) == 40) {
+                forge k = i + 2
+                while (k < n && ofs_str_char_at(s, k) != 41) { k++ }
+                if (k < n && k >= i + 3 && k + 1 < n && _sdf(ofs_str_char_at(s, k + 1))) { return k + 2 }
+            }
+            if (i + 1 < n && _sdf(ofs_str_char_at(s, i + 1))) { return i + 2 }
+            return -1
+        }
+        if (_limite(s, i)) {
+            forge j = i
+            while (j < n && _is_run(ofs_str_char_at(s, j))) { j++ }
+            if (j < n && ofs_str_char_at(s, j) == 95) {
+                forge k = j + 1
+                while (k < n && _is_run2(ofs_str_char_at(s, k))) { k++ }
+                forge m = k
+                while (m < n && _is_ws(ofs_str_char_at(s, m))) { m++ }
+                if (m < n && ofs_str_char_at(s, m) == 40) {
+                    forge q = m + 1
+                    while (q < n && _is_digit(ofs_str_char_at(s, q))) { q++ }
+                    if (q > m + 1 && q < n && ofs_str_char_at(s, q) == 41) { return q + 1 }
+                }
+                return k
+            }
+        }
+        return -1
+    }
+
+    // primeiro casamento (marcacao ou palavra protegida); ini = -1 se nao houver
+    vein _proximo_markup(s: obsidian, tags: Array<obsidian>) -> ApiTrecho {
+        forge n = ofs_str_len(s)
+        forge melhor_ini = -1
+        forge melhor_fim = -1
+        forge i = 0
+        while (i < n) {
+            forge f = _fim_markup(s, i)
+            if (f >= 0) {
+                melhor_ini = i
+                melhor_fim = f
+                break
+            }
+            i++
+        }
+        // palavras protegidas: empate favorece a regex (comparacao estrita)
+        forge k = 0
+        while (k < ofs_array_len(tags)) {
+            forge w = _aparar_ws(ofs_array_get(tags, k))
+            if (ofs_str_len(w) > 0) {
+                forge pos = _find(s, w, 0)
+                if (pos >= 0 && (melhor_ini < 0 || pos < melhor_ini)) {
+                    melhor_ini = pos
+                    melhor_fim = pos + ofs_str_len(w)
+                }
+            }
+            k++
+        }
+        forge r: ApiTrecho
+        r.ini = melhor_ini
+        r.fim = melhor_fim
+        return r
+    }
+
+    // ---------- HTTP com retentativas (os 3 tentativas do Rust) ----------
+
+    // Faz o pedido sob a trava do HTTP e devolve o corpo (2xx). Erros como no Rust.
+    vein _pedido(metodo: obsidian, url: obsidian, cab: obsidian, corpo: obsidian, rotulo: obsidian, msg_fim: obsidian) -> obsidian {
+        forge tentativa = 0
+        while (tentativa < 3) {
+            _pega_ficha()
+            _trava_http().lock()
+            forge r = http.request(metodo, url, cab, corpo)
+            forge erro_rede = ""
+            if (r.status == 0) { erro_rede = http.last_error }
+            _trava_http().unlock()
+            _devolve_ficha()
+            if (r.status == 0) {
+                if (tentativa < 2) {
+                    chrono.sleep_ms(500 * (1 << tentativa))
+                    tentativa++
+                    continue
+                }
+                throw "Não foi possível acessar " + rotulo + ": " + erro_rede
+            }
+            if ((r.status == 429 || r.status >= 500) && tentativa < 2) {
+                chrono.sleep_ms(750 * (1 << tentativa))
+                tentativa++
+                continue
+            }
+            if (r.status < 200 || r.status > 299) {
+                throw rotulo + " respondeu HTTP " + ofs_stone_to_obsidian(r.status)
+            }
+            return r.body
+        }
+        throw msg_fim
+    }
+
+    // ---------- JSON (sempre sob _json_trava; o reset esvazia o pool) ----------
+
+    vein _json_obter(h: stone, chave: obsidian) -> stone {
+        if (h < 0 || !json.is_obj(h)) { return -1 }
+        return json.get(h, chave)
+    }
+
+    // texto concatenado dos filhos de um array que sao strings
+    vein _json_concat_strings(arr: stone) -> obsidian {
+        forge out = ""
+        if (arr < 0 || !json.is_arr(arr)) { return out }
+        forge k = 0
+        while (k < json.len(arr)) {
+            forge v = json.at(arr, k)
+            if (v >= 0 && json.is_str(v)) { out = out + json.as_str(v) }
+            k++
+        }
+        return out
+    }
+
+    // gtx: [[["traduzido","original",...], ...], ...] -> concatena o primeiro item de cada segmento
+    vein _gtx_extrai(corpo: obsidian) -> obsidian {
+        _trava_json().lock()
+        forge raiz = json.parse(corpo)
+        forge out = ""
+        if (raiz >= 0 && json.is_arr(raiz)) {
+            forge primeiro = json.at(raiz, 0)
+            if (primeiro >= 0 && json.is_arr(primeiro)) {
+                forge k = 0
+                while (k < json.len(primeiro)) {
+                    forge seg = json.at(primeiro, k)
+                    if (seg >= 0 && json.is_arr(seg) && json.len(seg) > 0) {
+                        out = out + _json_concat_strings_um(json.at(seg, 0))
+                    }
+                    k++
+                }
+            }
+        }
+        json.reset()
+        _trava_json().unlock()
+        return out
+    }
+
+    vein _json_concat_strings_um(v: stone) -> obsidian {
+        if (v >= 0 && json.is_str(v)) { return json.as_str(v) }
+        return ""
+    }
+
+    // dict-chrome-ex: ["texto"] ou {"sentences":[{"trans":"..."}]}
+    vein _v2_extrai(corpo: obsidian) -> obsidian {
+        _trava_json().lock()
+        forge raiz = json.parse(corpo)
+        forge out = ""
+        if (raiz >= 0 && json.is_arr(raiz)) { out = _json_concat_strings(raiz) }
+        if (ofs_str_len(out) == 0 && raiz >= 0 && json.is_obj(raiz)) {
+            forge s = json.get(raiz, "sentences")
+            if (s >= 0 && json.is_arr(s)) {
+                forge k = 0
+                while (k < json.len(s)) {
+                    forge t = _json_obter(json.at(s, k), "trans")
+                    out = out + _json_concat_strings_um(t)
+                    k++
+                }
+            }
+        }
+        json.reset()
+        _trava_json().unlock()
+        return out
+    }
+
+    // MyMemory: responseData.translatedText
+    vein _mm_extrai(corpo: obsidian) -> obsidian {
+        _trava_json().lock()
+        forge raiz = json.parse(corpo)
+        forge out = _json_concat_strings_um(_json_obter(_json_obter(raiz, "responseData"), "translatedText"))
+        json.reset()
+        _trava_json().unlock()
+        return out
+    }
+
+    // LibreTranslate: translatedText (na raiz)
+    vein _libre_extrai(corpo: obsidian) -> obsidian {
+        _trava_json().lock()
+        forge raiz = json.parse(corpo)
+        forge out = _json_concat_strings_um(_json_obter(raiz, "translatedText"))
+        json.reset()
+        _trava_json().unlock()
+        return out
+    }
+
+    // DeepL: translations[0].text
+    vein _deepl_extrai(corpo: obsidian) -> obsidian {
+        _trava_json().lock()
+        forge raiz = json.parse(corpo)
+        forge out = ""
+        forge arr = _json_obter(raiz, "translations")
+        if (arr >= 0 && json.is_arr(arr) && json.len(arr) > 0) {
+            out = _json_concat_strings_um(_json_obter(json.at(arr, 0), "text"))
+        }
+        json.reset()
+        _trava_json().unlock()
+        return out
+    }
+
+    vein _json_libre(linha: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        _trava_json().lock()
+        forge o = json.obj()
+        json.put(o, "q", json.str(linha))
+        json.put(o, "source", json.str(de))
+        json.put(o, "target", json.str(para))
+        json.put(o, "format", json.str("text"))
+        forge s = json.stringify(o)
+        json.reset()
+        _trava_json().unlock()
+        return s
+    }
+
+    vein _json_deepl(linha: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        _trava_json().lock()
+        forge o = json.obj()
+        forge lista = json.arr()
+        json.push(lista, json.str(linha))
+        json.put(o, "text", lista)
+        json.put(o, "source_lang", json.str(de))
+        json.put(o, "target_lang", json.str(para))
+        forge s = json.stringify(o)
+        json.reset()
+        _trava_json().unlock()
+        return s
+    }
+
+    // ---------- provedores ----------
+
+    vein _google_gtx(linha: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        forge url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=" + de + "&tl=" + para + "&dt=t&q=" + _enc(linha)
+        forge corpo = _pedido("GET", url, "User-Agent: Mozilla/5.0\r\n", "", "Google Translate", "O tradutor não respondeu após três tentativas")
+        forge out = _gtx_extrai(corpo)
+        if (ofs_str_len(out) == 0) {
+            throw "Google Translate retornou uma resposta inválida; nenhum texto foi marcado como traduzido."
+        }
+        return out
+    }
+
+    vein _google_v2(linha: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        forge url = "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=" + de + "&tl=" + para + "&q=" + _enc(linha)
+        forge cab = "User-Agent: Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36\r\nAccept: application/json\r\n"
+        forge corpo = _pedido("GET", url, cab, "", "Google Translate (v2/chrome)", "Google Translate (v2/chrome) não respondeu após três tentativas")
+        forge out = _v2_extrai(corpo)
+        if (ofs_str_len(out) == 0) {
+            throw "Google Translate (v2/chrome) retornou resposta inválida."
+        }
+        return out
+    }
+
+    vein _mymemory(linha: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        forge url = "https://api.mymemory.translated.net/get?q=" + _enc(linha) + "&langpair=" + _enc(de + "|" + para)
+        forge corpo = _pedido("GET", url, "User-Agent: Mozilla/5.0\r\n", "", "MyMemory", "MyMemory não respondeu após três tentativas")
+        forge out = _mm_extrai(corpo)
+        if (ofs_str_len(out) == 0) { throw "MyMemory retornou resposta inválida." }
+        return out
+    }
+
+    vein _libretranslate(linha: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        forge corpo_json = _json_libre(linha, de, para)
+        forge cab = "Content-Type: application/json\r\nUser-Agent: Mozilla/5.0\r\n"
+        forge corpo = _pedido("POST", "https://libretranslate.de/translate", cab, corpo_json, "LibreTranslate", "LibreTranslate não respondeu após três tentativas")
+        forge out = _libre_extrai(corpo)
+        if (ofs_str_len(out) == 0) { throw "LibreTranslate retornou resposta inválida." }
+        return out
+    }
+
+    vein _deepl_free(linha: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        forge chave = env.get("DEEPL_API_KEY")
+        if (ofs_str_len(chave) == 0) { throw "DeepL Free requer DEEPL_API_KEY no ambiente." }
+        // DeepL usa maiusculas e "-" no lugar de "_"
+        forge de_d = _maiusculas(_replace_todos(de, "_", "-"))
+        forge para_d = _maiusculas(_replace_todos(para, "_", "-"))
+        forge corpo_json = _json_deepl(linha, de_d, para_d)
+        forge cab = "Authorization: DeepL-Auth-Key " + chave + "\r\nContent-Type: application/json\r\n"
+        forge corpo = _pedido("POST", "https://api-free.deepl.com/v2/translate", cab, corpo_json, "DeepL", "DeepL não respondeu após três tentativas")
+        forge out = _deepl_extrai(corpo)
+        if (ofs_str_len(out) == 0) { throw "DeepL retornou resposta inválida." }
+        return out
+    }
+
+    vein _maiusculas(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge b = strbuf.create(n + 4)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (c >= 97 && c <= 122) { c = c - 32 }
+            strbuf.append_char(b, c)
+            i++
+        }
+        forge out = strbuf.to_obsidian(b)
+        strbuf.release(b)
+        return out
+    }
+
+    // traducao de uma linha/trecho, com cache (chave inclui motor e idiomas)
+    vein _traduzir_um(linha: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        _garantir_pronto()
+        forge motor = _motor_ativo
+        forge de_n = provider_lang_code(motor, de)
+        forge para_n = provider_lang_code(motor, para)
+        forge chave = ofs_stone_to_obsidian(motor) + "|" + de_n + "\u001f" + para_n + "\u001f" + linha
+        _trava_cache().lock()
+        forge tem = textmap.has(_cache_mapa, chave)
+        forge achado = ""
+        if (tem) { achado = textmap.get_str(_cache_mapa, chave) }
+        _trava_cache().unlock()
+        if (tem) { return achado }
+        forge r = ""
+        if (motor == GOOGLE_LEGACY) { r = _google_gtx(linha, de_n, para_n) }
+        else if (motor == GOOGLE_V2) { r = _google_v2(linha, de_n, para_n) }
+        else if (motor == MYMEMORY) { r = _mymemory(linha, de_n, para_n) }
+        else if (motor == LIBRETRANSLATE) { r = _libretranslate(linha, de_n, para_n) }
+        else { r = _deepl_free(linha, de_n, para_n) }
+        _trava_cache().lock()
+        textmap.set_str(_cache_mapa, chave, r)
+        _trava_cache().unlock()
+        return r
+    }
+
+    // traduz so o miolo do segmento e preserva os espacos das pontas
+    vein _traduzir_segmento(texto: obsidian, de: obsidian, para: obsidian, pivo: bool) -> obsidian {
+        forge n = ofs_str_len(texto)
+        forge esq = 0
+        while (esq < n && _is_ws(ofs_str_char_at(texto, esq))) { esq++ }
+        forge nucleo = _aparar_ws(texto)
+        if (ofs_str_len(nucleo) == 0) { return texto }
+        forge fim_nucleo = esq + ofs_str_len(nucleo)
+        forge traduzido = ""
+        if (pivo && !ofs_str_eq(de, "en") && !ofs_str_eq(para, "en")) {
+            forge en = _traduzir_um(nucleo, de, "en")
+            traduzido = _traduzir_um(en, "en", para)
+        } else {
+            traduzido = _traduzir_um(nucleo, de, para)
+        }
+        return ofs_str_substr(texto, 0, esq) + traduzido + ofs_str_substr(texto, fim_nucleo, n - fim_nucleo)
+    }
+
+    // traduz o texto deixando as marcacoes (tags, variaveis) intactas
+    vein translate_preserving_markup(texto: obsidian, de: obsidian, para: obsidian, pivo: bool, tags: Array<obsidian>) -> obsidian {
+        if (_vazio_ws(texto)) { return texto }
+        forge n = ofs_str_len(texto)
+        forge saida = ""
+        forge cursor = 0
+        while (true) {
+            forge resto = ofs_str_substr(texto, cursor, n - cursor)
+            forge t = _proximo_markup(resto, tags)
+            if (t.ini < 0) { break }
+            forge aberto = cursor + t.ini
+            forge fechado = cursor + t.fim
+            forge visivel = ofs_str_substr(texto, cursor, aberto - cursor)
+            forge pedacos = split_for_translation(visivel)
+            forge k = 0
+            while (k < ofs_array_len(pedacos)) {
+                forge p = ofs_array_get(pedacos, k)
+                if (ofs_str_len(p) > 0) { saida = saida + _traduzir_segmento(p, de, para, pivo) }
+                k++
+            }
+            saida = saida + ofs_str_substr(texto, aberto, fechado - aberto)
+            cursor = fechado
+        }
+        forge resto_final = ofs_str_substr(texto, cursor, n - cursor)
+        forge pedacos_fim = split_for_translation(resto_final)
+        forge j = 0
+        while (j < ofs_array_len(pedacos_fim)) {
+            forge p2 = ofs_array_get(pedacos_fim, j)
+            if (ofs_str_len(p2) > 0) { saida = saida + _traduzir_segmento(p2, de, para, pivo) }
+            j++
+        }
+        return saida
+    }
+
+    // uma linha visual de cada vez, preservando o terminador (\n, \r\n)
+    vein translate_preserving_lines(texto: obsidian, de: obsidian, para: obsidian, pivo: bool, tags: Array<obsidian>) -> obsidian {
+        forge n = ofs_str_len(texto)
+        forge saida = ""
+        forge pos = 0
+        while (pos < n) {
+            forge k = _find(texto, "\n", pos)
+            forge cru = ""
+            if (k >= 0) {
+                cru = ofs_str_substr(texto, pos, k + 1 - pos)
+                pos = k + 1
+            } else {
+                cru = ofs_str_substr(texto, pos, n - pos)
+                pos = n
+            }
+            forge term = ""
+            forge com_cr = cru
+            if (ofs_str_len(cru) > 0 && ofs_str_char_at(cru, ofs_str_len(cru) - 1) == 10) {
+                term = "\n"
+                com_cr = ofs_str_substr(cru, 0, ofs_str_len(cru) - 1)
+            }
+            forge cr = ""
+            forge linha = com_cr
+            if (ofs_str_len(com_cr) > 0 && ofs_str_char_at(com_cr, ofs_str_len(com_cr) - 1) == 13) {
+                cr = "\r"
+                linha = ofs_str_substr(com_cr, 0, ofs_str_len(com_cr) - 1)
+            }
+            saida = saida + translate_preserving_markup(linha, de, para, pivo, tags) + cr + term
+        }
+        return saida
+    }
+
+    // traducao sequencial de uma lista (cada texto, linha a linha)
+    vein translate_batch(textos: Array<obsidian>, url: obsidian, de: obsidian, para: obsidian, pivo: bool, tags: Array<obsidian>) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge k = 0
+        while (k < ofs_array_len(textos)) {
+            forge t = ofs_array_get(textos, k)
+            if (_vazio_ws(t)) {
+                ofs_array_push(out, "")
+            } else {
+                ofs_array_push(out, translate_preserving_lines(t, de, para, pivo, tags))
+            }
+            k++
+        }
+        return out
+    }
+
+    // ---------- lote concorrente (translate_batch_concurrent) ----------
+
+    // monta um pacote: texto com as marcacoes trocadas por tokens
+    vein _prepara_pacote(indice: stone, texto: obsidian, tags: Array<obsidian>) -> ApiPacote {
+        forge n = ofs_str_len(texto)
+        forge esq = 0
+        while (esq < n && _is_ws(ofs_str_char_at(texto, esq))) { esq++ }
+        forge nucleo = _aparar_ws(texto)
+        forge fim_nucleo = esq + ofs_str_len(nucleo)
+        forge m = ofs_str_len(nucleo)
+        forge mascarado = ""
+        forge tok: Array<obsidian> = []
+        forge val: Array<obsidian> = []
+        forge cursor = 0
+        while (true) {
+            forge resto = ofs_str_substr(nucleo, cursor, m - cursor)
+            forge t = _proximo_markup(resto, tags)
+            if (t.ini < 0) { break }
+            forge aberto = cursor + t.ini
+            forge fechado = cursor + t.fim
+            mascarado = mascarado + ofs_str_substr(nucleo, cursor, aberto - cursor)
+            forge token = "⟦TBXT" + _pad(indice, 4) + "_" + _pad(ofs_array_len(tok), 3) + "⟧"
+            ofs_array_push(tok, token)
+            ofs_array_push(val, ofs_str_substr(nucleo, aberto, fechado - aberto))
+            mascarado = mascarado + token
+            cursor = fechado
+        }
+        mascarado = mascarado + ofs_str_substr(nucleo, cursor, m - cursor)
+        forge p: ApiPacote
+        p.indice = indice
+        p.mascarado = mascarado
+        p.esq = ofs_str_substr(texto, 0, esq)
+        p.dir = ofs_str_substr(texto, fim_nucleo, n - fim_nucleo)
+        p.tok = tok
+        p.val = val
+        return p
+    }
+
+    // numero com zeros a esquerda (format!("{:0w$}"))
+    vein _pad(n: stone, largura: stone) -> obsidian {
+        forge s = ofs_stone_to_obsidian(n)
+        while (ofs_str_len(s) < largura) { s = "0" + s }
+        return s
+    }
+
+    vein _novo_array_stone() -> Array<stone> {
+        forge a: Array<stone> = []
+        return a
+    }
+
+    // traduz o grupo inteiro numa so requisicao; lanca erro se o servico estragou o lote
+    vein _lote_traduzido(lote: ApiLote, grupo: Array<stone>) -> void {
+        forge n = ofs_array_len(grupo)
+        forge payload = ""
+        forge k = 0
+        while (k < n) {
+            forge it = ofs_array_get(lote.itens, ofs_array_get(grupo, k))
+            if (k > 0) { payload = payload + PACK_SEPARATOR }
+            payload = payload + it.mascarado
+            k++
+        }
+        if (_enc_len(payload) > MAX_ENCODED_TEXT_LEN) { throw ERRO_LOTE_LIMITE }
+        forge traduzido = ""
+        if (lote.pivo && !ofs_str_eq(lote.de, "en") && !ofs_str_eq(lote.para, "en")) {
+            forge en = _traduzir_um(payload, lote.de, "en")
+            traduzido = _traduzir_um(en, "en", lote.para)
+        } else {
+            traduzido = _traduzir_um(payload, lote.de, lote.para)
+        }
+        forge pedacos = _split_str(traduzido, "⟦TBXITEM⟧")
+        if (ofs_array_len(pedacos) != n) { throw ERRO_SEPARADORES }
+        forge saida: Array<obsidian> = []
+        forge idxs: Array<stone> = []
+        k = 0
+        while (k < n) {
+            forge it2 = ofs_array_get(lote.itens, ofs_array_get(grupo, k))
+            forge restaurado = _aparar_nl(ofs_array_get(pedacos, k))
+            forge t = 0
+            while (t < ofs_array_len(it2.tok)) {
+                forge tok = ofs_array_get(it2.tok, t)
+                if (_find(restaurado, tok, 0) < 0) { throw ERRO_MARCADOR }
+                restaurado = _replace_todos(restaurado, tok, ofs_array_get(it2.val, t))
+                t++
+            }
+            ofs_array_push(saida, it2.esq + restaurado + it2.dir)
+            ofs_array_push(idxs, it2.indice)
+            k++
+        }
+        _publicar(lote, idxs, saida)
+    }
+
+    vein _publicar(lote: ApiLote, idxs: Array<stone>, valores: Array<obsidian>) -> void {
+        forge m = ofs_array_get(lote.trava, 0)
+        m.lock()
+        forge k = 0
+        while (k < ofs_array_len(idxs)) {
+            forge i = ofs_array_get(idxs, k)
+            ofs_array_set(lote.resultados, i, ofs_array_get(valores, k))
+            ofs_array_set(lote.feito, i, 1)
+            k++
+        }
+        m.unlock()
+    }
+
+    // fallback: traduz cada item sozinho (usado quando o servico estraga o lote)
+    vein _fallback(lote: ApiLote, grupo: Array<stone>) -> void {
+        forge k = 0
+        while (k < ofs_array_len(grupo)) {
+            forge it = ofs_array_get(lote.itens, ofs_array_get(grupo, k))
+            forge original = it.esq + it.mascarado + it.dir
+            forge tr = translate_preserving_lines(original, lote.de, lote.para, lote.pivo, lote.tags)
+            forge t = 0
+            while (t < ofs_array_len(it.tok)) {
+                tr = _replace_todos(tr, ofs_array_get(it.tok, t), ofs_array_get(it.val, t))
+                t++
+            }
+            forge idxs: Array<stone> = []
+            ofs_array_push(idxs, it.indice)
+            forge vals: Array<obsidian> = []
+            ofs_array_push(vals, tr)
+            _publicar(lote, idxs, vals)
+            k++
+        }
+    }
+
+    vein _executa_grupo(lote: ApiLote, g: stone) -> void {
+        forge grupo = ofs_array_get(lote.grupos, g)
+        forge atraso = (g % lote.concorrencia) * 60
+        if (atraso > 0) { chrono.sleep_ms(atraso) }
+        tremor {
+            _lote_traduzido(lote, grupo)
+        } catch (e: obsidian) {
+            if (ofs_str_eq(e, ERRO_LOTE_LIMITE) || ofs_str_eq(e, ERRO_SEPARADORES) || ofs_str_eq(e, ERRO_MARCADOR)) {
+                _fallback(lote, grupo)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    // trabalhador: pega grupos da fila ate acabar ou ate um erro fatal
+    vein _trabalhador(lote: ApiLote) -> void {
+        forge m = ofs_array_get(lote.trava, 0)
+        while (true) {
+            forge g = -1
+            m.lock()
+            if (ofs_str_len(ofs_array_get(lote.erro, 0)) == 0 && ofs_array_get(lote.proximo, 0) < ofs_array_len(lote.grupos)) {
+                g = ofs_array_get(lote.proximo, 0)
+                ofs_array_set(lote.proximo, 0, g + 1)
+            }
+            m.unlock()
+            if (g < 0) { break }
+            tremor {
+                _executa_grupo(lote, g)
+            } catch (e: obsidian) {
+                m.lock()
+                if (ofs_str_len(ofs_array_get(lote.erro, 0)) == 0) { ofs_array_set(lote.erro, 0, e) }
+                m.unlock()
+            }
+        }
+    }
+
+    vein translate_batch_concurrent(textos: Array<obsidian>, de: obsidian, para: obsidian, concorrencia_pedida: stone, pivo: bool, tags: Array<obsidian>) -> Array<obsidian> {
+        _garantir_pronto()
+        forge conc = concorrencia_pedida
+        if (conc < 1) { conc = 1 }
+        if (conc > 4) { conc = 4 }
+        forge n = ofs_array_len(textos)
+        if (n <= 1) { return translate_batch(textos, "", de, para, pivo, tags) }
+
+        forge resultados: Array<obsidian> = []
+        forge feito: Array<stone> = []
+        forge k = 0
+        while (k < n) {
+            ofs_array_push(resultados, "")
+            ofs_array_push(feito, 0)
+            k++
+        }
+        forge itens: Array<ApiPacote> = []
+        forge grupos: Array<Array<stone>> = []
+        forge atual = _novo_array_stone()
+        forge enc_atual = 0
+        forge enc_sep = _enc_len(PACK_SEPARATOR)
+        k = 0
+        while (k < n) {
+            forge t = ofs_array_get(textos, k)
+            if (_vazio_ws(t)) {
+                ofs_array_set(resultados, k, "")
+                ofs_array_set(feito, k, 1)
+                k++
+                continue
+            }
+            forge pac = _prepara_pacote(k, t, tags)
+            ofs_array_push(itens, pac)
+            forge idx_item = ofs_array_len(itens) - 1
+            forge enc_m = _enc_len(pac.mascarado)
+            forge custo = enc_m
+            if (ofs_array_len(atual) > 0) { custo = custo + enc_sep }
+            if (ofs_array_len(atual) > 0 && (ofs_array_len(atual) >= PACK_MAX_ITEMS || enc_atual + custo > PACK_MAX_ENCODED_LEN)) {
+                ofs_array_push(grupos, atual)
+                atual = _novo_array_stone()
+                enc_atual = 0
+            }
+            enc_atual = enc_atual + enc_m
+            if (ofs_array_len(atual) > 0) { enc_atual = enc_atual + enc_sep }
+            ofs_array_push(atual, idx_item)
+            k++
+        }
+        if (ofs_array_len(atual) > 0) { ofs_array_push(grupos, atual) }
+
+        forge lote: ApiLote
+        forge trava: Array<Clasp> = []
+        ofs_array_push(trava, clasp.new())
+        forge prox: Array<stone> = []
+        ofs_array_push(prox, 0)
+        forge erro: Array<obsidian> = []
+        ofs_array_push(erro, "")
+        lote.trava = trava
+        lote.itens = itens
+        lote.grupos = grupos
+        lote.resultados = resultados
+        lote.feito = feito
+        lote.proximo = prox
+        lote.erro = erro
+        lote.de = de
+        lote.para = para
+        lote.pivo = pivo
+        lote.tags = tags
+        lote.concorrencia = conc
+
+        // quatro trabalhadores no maximo (o limite do Rust); os que nao tem grupo saem logo.
+        // Um trabalhador sem grupo nao faz nada, entao o numero fixo nao muda o resultado.
+        forge t0 = plume(geode () -> void { if (conc >= 1) { _trabalhador(lote) } })
+        forge t1 = plume(geode () -> void { if (conc >= 2) { _trabalhador(lote) } })
+        forge t2 = plume(geode () -> void { if (conc >= 3) { _trabalhador(lote) } })
+        forge t3 = plume(geode () -> void { if (conc >= 4) { _trabalhador(lote) } })
+        t0.join()
+        t1.join()
+        t2.join()
+        t3.join()
+
+        if (ofs_str_len(ofs_array_get(erro, 0)) > 0) { throw ofs_array_get(erro, 0) }
+        forge out: Array<obsidian> = []
+        k = 0
+        while (k < n) {
+            if (ofs_array_get(feito, k) == 0) { throw "Resposta de tradução ausente" }
+            ofs_array_push(out, ofs_array_get(resultados, k))
+            k++
+        }
+        return out
+    }
+
+    // ---------- idiomas ----------
+
+    vein _antes_de(s: obsidian, sep: obsidian) -> obsidian {
+        forge k = _find(s, sep, 0)
+        if (k < 0) { return s }
+        return ofs_str_substr(s, 0, k)
+    }
+
+    // nome ou codigo -> codigo (get_lang_code); "auto" quando nao reconhece
+    vein get_lang_code(nome: obsidian) -> obsidian {
+        forge k = 0
+        while (k < ofs_array_len(_IDIOMA_ALIAS)) {
+            if (ofs_str_eq(ofs_array_get(_IDIOMA_ALIAS, k), nome)) { return ofs_array_get(_IDIOMA_ALIAS_COD, k) }
+            k++
+        }
+        return "auto"
+    }
+
+    // locale ("pt_BR", "pt-br", "pt") -> base em minusculas ("pt")
+    vein get_lang_code_of_locale(locale: obsidian) -> obsidian {
+        return _minusculas(_antes_de(_replace_todos(locale, "-", "_"), "_"))
+    }
+
+    // codigo -> nome (get_lang_name)
+    vein get_lang_name(code: obsidian) -> obsidian {
+        forge normalizado = _replace_todos(code, "_", "-")
+        if (ofs_str_eq(_minusculas(normalizado), "pt-br")) { return "Português (Brasil)" }
+        // split(['_', '-']).next()
+        forge base = _antes_de(_antes_de(code, "_"), "-")
+        forge k = 0
+        while (k < ofs_array_len(_IDIOMA_CODIGO)) {
+            if (ofs_str_eq(ofs_array_get(_IDIOMA_CODIGO, k), base)) { return ofs_array_get(_IDIOMA_NOME, k) }
+            k++
+        }
+        return "Detectar Automaticamente"
+    }
+
+    // codigo interno -> formato do provedor (provider_lang_code)
+    vein provider_lang_code(motor: stone, code: obsidian) -> obsidian {
+        forge norm = _replace_todos(code, "_", "-")
+        forge lower = _minusculas(norm)
+        forge pt_br = ofs_str_eq(lower, "pt-br")
+        forge pt = ofs_str_eq(lower, "pt")
+        if (motor == GOOGLE_LEGACY || motor == GOOGLE_V2) {
+            if (pt_br) { return "pt-BR" }
+            if (pt) { return "pt" }
+            return norm
+        }
+        if (motor == MYMEMORY) {
+            if (pt_br) { return "pt-BR" }
+            if (pt) { return "pt-PT" }
+            return norm
+        }
+        if (motor == LIBRETRANSLATE) {
+            return _antes_de(lower, "-")
+        }
+        // DeepL
+        if (pt_br) { return "PT-BR" }
+        if (pt) { return "PT-PT" }
+        return _maiusculas(norm)
+    }
+
+    // detecta o idioma do texto pelo gtx (sl=auto); "" quando nao consegue
+    vein detect_language(texto: obsidian) -> obsidian {
+        _garantir_pronto()
+        forge url = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=en&dt=t&q=" + _enc(texto)
+        forge corpo = ""
+        tremor {
+            _trava_http().lock()
+            forge r = http.request("GET", url, "User-Agent: Mozilla/5.0\r\n", "")
+            _trava_http().unlock()
+            if (r.status >= 200 && r.status <= 299) { corpo = r.body }
+        } catch (e: obsidian) {
+            corpo = ""
+        }
+        if (ofs_str_len(corpo) == 0) { return "" }
+        _trava_json().lock()
+        forge raiz = json.parse(corpo)
+        forge lang = ""
+        if (raiz >= 0 && json.is_arr(raiz) && json.len(raiz) > 2) {
+            lang = _json_concat_strings_um(json.at(raiz, 2))
+        }
+        json.reset()
+        _trava_json().unlock()
+        return lang
+    }
+
+
+    // tabelas de idiomas (geradas a partir de src/api.rs)
+    // Tabela alias->codigo (get_lang_code), na ordem do match original.
+    forge _IDIOMA_ALIAS: Array<obsidian> = ["Afrikaans", "af", "Albanian", "sq", "Amharic", "am", "Arabic", "ar", "Armenian", "hy", "Azerbaijani", "az", "Basque", "eu", "Belarusian", "be", "Bengali", "bn", "Bosnian", "bs", "Bulgarian", "bg", "Catalan", "ca", "Cebuano", "ceb", "Chichewa", "ny", "Chinese (Simplified)", "zh-CN", "Chinese (Traditional)", "zh-TW", "Corsican", "co", "Croatian", "hr", "Czech", "cs", "Danish", "da", "Dutch", "nl", "English", "Inglês", "ingles", "inglês", "en", "Esperanto", "eo", "Estonian", "et", "Filipino", "tl", "Finnish", "fi", "French", "fr", "Frisian", "fy", "Galician", "gl", "Georgian", "ka", "German", "de", "Greek", "el", "Gujarati", "gu", "Haitian Creole", "ht", "Hausa", "ha", "Hawaiian", "haw", "Hebrew", "iw", "Hindi", "hi", "Hmong", "hmn", "Hungarian", "hu", "Icelandic", "is", "Igbo", "ig", "Indonesian", "id", "Irish", "ga", "Italian", "it", "Japanese", "Japonês", "japones", "japonês", "ja", "Javanese", "jw", "Kannada", "kn", "Kazakh", "kk", "Khmer", "km", "Korean", "ko", "Kurdish (Kurmanji)", "ku", "Kyrgyz", "ky", "Lao", "lo", "Latin", "la", "Latvian", "lv", "Lithuanian", "lt", "Luxembourgish", "lb", "Macedonian", "mk", "Malagasy", "mg", "Malay", "ms", "Malayalam", "ml", "Maltese", "mt", "Maori", "mi", "Marathi", "mr", "Mongolian", "mn", "Myanmar (Burmese)", "my", "Nepali", "ne", "Norwegian", "no", "Pashto", "ps", "Persian", "fa", "Polish", "pl", "Portuguese", "pt", "Português", "português", "portuguese", "Portuguese (Portugal)", "Português (Portugal)", "Portuguese (Brazil)", "Português (Brasil)", "pt-BR", "pt_BR", "Punjabi", "pa", "Romanian", "ro", "Russian", "Russo", "russo", "ru", "Samoan", "sm", "Scots Gaelic", "gd", "Serbian", "sr", "Sesotho", "st", "Shona", "sn", "Sindhi", "sd", "Sinhala", "si", "Slovak", "sk", "Slovenian", "sl", "Somali", "so", "Spanish", "Espanhol", "espanhol", "es", "Sundanese", "su", "Swahili", "sw", "Swedish", "sv", "Tajik", "tg", "Tamil", "ta", "Telugu", "te", "Thai", "th", "Turkish", "tr", "Ukrainian", "uk", "Urdu", "ur", "Uzbek", "uz", "Vietnamese", "vi", "Welsh", "cy", "Xhosa", "xh", "Yiddish", "yi", "Yoruba", "yo", "Zulu", "zu"]
+    forge _IDIOMA_ALIAS_COD: Array<obsidian> = ["af", "af", "sq", "sq", "am", "am", "ar", "ar", "hy", "hy", "az", "az", "eu", "eu", "be", "be", "bn", "bn", "bs", "bs", "bg", "bg", "ca", "ca", "ceb", "ceb", "ny", "ny", "zh-CN", "zh-CN", "zh-TW", "zh-TW", "co", "co", "hr", "hr", "cs", "cs", "da", "da", "nl", "nl", "en", "en", "en", "en", "en", "eo", "eo", "et", "et", "tl", "tl", "fi", "fi", "fr", "fr", "fy", "fy", "gl", "gl", "ka", "ka", "de", "de", "el", "el", "gu", "gu", "ht", "ht", "ha", "ha", "haw", "haw", "iw", "iw", "hi", "hi", "hmn", "hmn", "hu", "hu", "is", "is", "ig", "ig", "id", "id", "ga", "ga", "it", "it", "ja", "ja", "ja", "ja", "ja", "jw", "jw", "kn", "kn", "kk", "kk", "km", "km", "ko", "ko", "ku", "ku", "ky", "ky", "lo", "lo", "la", "la", "lv", "lv", "lt", "lt", "lb", "lb", "mk", "mk", "mg", "mg", "ms", "ms", "ml", "ml", "mt", "mt", "mi", "mi", "mr", "mr", "mn", "mn", "my", "my", "ne", "ne", "no", "no", "ps", "ps", "fa", "fa", "pl", "pl", "pt", "pt", "pt", "pt", "pt", "pt", "pt", "pt-BR", "pt-BR", "pt-BR", "pt-BR", "pa", "pa", "ro", "ro", "ru", "ru", "ru", "ru", "sm", "sm", "gd", "gd", "sr", "sr", "st", "st", "sn", "sn", "sd", "sd", "si", "si", "sk", "sk", "sl", "sl", "so", "so", "es", "es", "es", "es", "su", "su", "sw", "sw", "sv", "sv", "tg", "tg", "ta", "ta", "te", "te", "th", "th", "tr", "tr", "uk", "uk", "ur", "ur", "uz", "uz", "vi", "vi", "cy", "cy", "xh", "xh", "yi", "yi", "yo", "yo", "zu", "zu"]
+    // Tabela codigo->nome (get_lang_name), base do codigo.
+    forge _IDIOMA_CODIGO: Array<obsidian> = ["af", "sq", "am", "ar", "hy", "az", "eu", "be", "bn", "bs", "bg", "ca", "ceb", "ny", "zh-CN", "zh-TW", "co", "hr", "cs", "da", "nl", "en", "eo", "et", "tl", "fi", "fr", "fy", "gl", "ka", "de", "el", "gu", "ht", "ha", "haw", "iw", "hi", "hmn", "hu", "is", "ig", "id", "ga", "it", "ja", "jw", "kn", "kk", "km", "ko", "ku", "ky", "lo", "la", "lv", "lt", "lb", "mk", "mg", "ms", "ml", "mt", "mi", "mr", "mn", "my", "ne", "no", "ps", "fa", "pl", "pt", "pt-BR", "pa", "ro", "ru", "sm", "gd", "sr", "st", "sn", "sd", "si", "sk", "sl", "so", "es", "su", "sw", "sv", "tg", "ta", "te", "th", "tr", "uk", "ur", "uz", "vi", "cy", "xh", "yi", "yo", "zu"]
+    forge _IDIOMA_NOME: Array<obsidian> = ["Afrikaans", "Albanian", "Amharic", "Arabic", "Armenian", "Azerbaijani", "Basque", "Belarusian", "Bengali", "Bosnian", "Bulgarian", "Catalan", "Cebuano", "Chichewa", "Chinese (Simplified)", "Chinese (Traditional)", "Corsican", "Croatian", "Czech", "Danish", "Dutch", "English", "Esperanto", "Estonian", "Filipino", "Finnish", "French", "Frisian", "Galician", "Georgian", "German", "Greek", "Gujarati", "Haitian Creole", "Hausa", "Hawaiian", "Hebrew", "Hindi", "Hmong", "Hungarian", "Icelandic", "Igbo", "Indonesian", "Irish", "Italian", "Japanese", "Javanese", "Kannada", "Kazakh", "Khmer", "Korean", "Kurdish (Kurmanji)", "Kyrgyz", "Lao", "Latin", "Latvian", "Lithuanian", "Luxembourgish", "Macedonian", "Malagasy", "Malay", "Malayalam", "Maltese", "Maori", "Marathi", "Mongolian", "Myanmar (Burmese)", "Nepali", "Norwegian", "Pashto", "Persian", "Polish", "Portuguese", "Português (Brasil)", "Punjabi", "Romanian", "Russian", "Samoan", "Scots Gaelic", "Serbian", "Sesotho", "Shona", "Sindhi", "Sinhala", "Slovak", "Slovenian", "Somali", "Spanish", "Sundanese", "Swahili", "Swedish", "Tajik", "Tamil", "Telugu", "Thai", "Turkish", "Ukrainian", "Urdu", "Uzbek", "Vietnamese", "Welsh", "Xhosa", "Yiddish", "Yoruba", "Zulu"]
+    forge ALL_LANGUAGES: Array<obsidian> = ["Afrikaans", "Albanian", "Amharic", "Arabic", "Armenian", "Azerbaijani", "Basque", "Belarusian", "Bengali", "Bosnian", "Bulgarian", "Catalan", "Cebuano", "Chichewa", "Chinese (Simplified)", "Chinese (Traditional)", "Corsican", "Croatian", "Czech", "Danish", "Dutch", "English", "Esperanto", "Estonian", "Filipino", "Finnish", "French", "Frisian", "Galician", "Georgian", "German", "Greek", "Gujarati", "Haitian Creole", "Hausa", "Hawaiian", "Hebrew", "Hindi", "Hmong", "Hungarian", "Icelandic", "Igbo", "Indonesian", "Irish", "Italian", "Japanese", "Javanese", "Kannada", "Kazakh", "Khmer", "Korean", "Kurdish (Kurmanji)", "Kyrgyz", "Lao", "Latin", "Latvian", "Lithuanian", "Luxembourgish", "Macedonian", "Malagasy", "Malay", "Malayalam", "Maltese", "Maori", "Marathi", "Mongolian", "Myanmar (Burmese)", "Nepali", "Norwegian", "Pashto", "Persian", "Polish", "Portuguese", "Português (Brasil)", "Punjabi", "Romanian", "Russian", "Samoan", "Scots Gaelic", "Serbian", "Sesotho", "Shona", "Sindhi", "Sinhala", "Slovak", "Slovenian", "Somali", "Spanish", "Sundanese", "Swahili", "Swedish", "Tajik", "Tamil", "Telugu", "Thai", "Turkish", "Ukrainian", "Urdu", "Uzbek", "Vietnamese", "Welsh", "Xhosa", "Yiddish", "Yoruba", "Zulu"]
+    forge ALL_ENGINES: Array<stone> = [0, 1, 2, 3, 4]
+}

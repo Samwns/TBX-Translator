@@ -1,0 +1,406 @@
+// TBX Translator (OFS) - logica do injetor de fontes (sem a tela).
+// Porte de src/font_injector.rs: varredura e injecao de fontes para Ren'Py, Unity
+// (extrator C#) e Godot (.pck), mais o download das fontes curadas.
+//
+// Desvios (ver CONTRATO.md, secao MOTORES):
+//   - A tela, os estados de UI e a pre-visualizacao (rusttype/egui) NAO foram portados:
+//     rasterize_text_preview, get/create_*_texture e render_* ficam com o APP.
+//   - export_tmp_atlas_preview devolve o PPM: a stdlib nao tem encoder de PNG (png.ofs so
+//     decodifica), entao a conversao para PNG ficou pendente.
+//   - Ren'Py: o dumper roda com renpy_extractor.spawn_renpy_hidden(executable, pidfile).
+//   - Unity: os comandos do extrator C# rodam por `sh -c "cd <pasta> && exec ..."`.
+//   - Download: curl (process), gravado em $XDG_DATA_HOME/tbx_translator/fonts.
+
+attach {process}
+attach {fs}
+attach {utf8}
+attach {chrono}
+attach {sort}
+attach {json}
+attach {F:tarefas.ofs}
+attach {F:paths.ofs}
+attach {F:api.ofs}
+attach {F:renpy_extractor.ofs}
+attach {F:unity_extractor.ofs}
+attach {F:godot_extractor.ofs}
+attach {F:godot_pck.ofs}
+
+// Script de varredura de fontes no Ren'Py (dumper, do font_injector.rs).
+const DUMPER_RPY: obsidian = "\ninit 999 python:\n    import json\n    import os\n    import sys\n    import io\n    fonts = []\n\n    font_dir = os.path.join(renpy.config.basedir, \"game\", \"tbx_temp_fonts\")\n    try:\n        os.makedirs(font_dir)\n    except Exception:\n        pass\n\n    for f in renpy.list_files():\n        fl = f.lower()\n        if fl.endswith((\".ttf\", \".otf\", \".woff\", \".woff2\")):\n            fonts.append(f)\n            try:\n                content = renpy.file(f).read()\n                out_path = os.path.join(font_dir, os.path.basename(f))\n                with open(out_path, \"wb\") as out_f:\n                    out_f.write(content)\n            except:\n                pass\n    try:\n        with io.open(renpy.config.basedir + \"/game/tbx_fonts.json\", \"w\", encoding=\"utf-8\") as out:\n            json.dump(fonts, out, ensure_ascii=False, indent=4)\n        with open(renpy.config.basedir + \"/game/tbx_fonts.json.done\", \"w\") as f:\n            f.write(\"1\")\n    except Exception as e:      pass\n    renpy.quit()\n"
+forge FONTES_NOME: Array<obsidian> = ["Roboto", "Open Sans", "Oswald", "Press Start 2P", "VT323", "Cinzel", "Creepster", "Comic Neue", "Ubuntu"]
+forge FONTES_URL: Array<obsidian> = ["https://github.com/googlefonts/roboto/raw/main/src/hinted/Roboto-Regular.ttf", "https://github.com/googlefonts/opensans/raw/main/fonts/ttf/OpenSans-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/oswald/Oswald%5Bwght%5D.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/pressstart2p/PressStart2P-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/vt323/VT323-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzel/Cinzel%5Bwght%5D.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/creepster/Creepster-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ofl/comicneue/ComicNeue-Regular.ttf", "https://raw.githubusercontent.com/google/fonts/main/ufl/ubuntu/Ubuntu-Regular.ttf"]
+
+namespace font_injector {
+
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && (ofs_str_char_at(s, a) == 10 || ofs_str_char_at(s, a) == 13 || ofs_str_char_at(s, a) == 32 || ofs_str_char_at(s, a) == 9)) { a++ }
+        forge b = n
+        while (b > a && (ofs_str_char_at(s, b - 1) == 10 || ofs_str_char_at(s, b - 1) == 13 || ofs_str_char_at(s, b - 1) == 32 || ofs_str_char_at(s, b - 1) == 9)) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    vein _find(s: obsidian, sub: obsidian, desde: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(sub)
+        forge i = desde
+        while (i + m <= n) {
+            forge j = 0
+            while (j < m && ofs_str_char_at(s, i + j) == ofs_str_char_at(sub, j)) { j++ }
+            if (j == m) { return i }
+            i++
+        }
+        return -1
+    }
+
+    vein _comeca(s: obsidian, pref: obsidian) -> bool {
+        if (ofs_str_len(s) < ofs_str_len(pref)) { return false }
+        return ofs_str_eq(ofs_str_substr(s, 0, ofs_str_len(pref)), pref)
+    }
+
+    vein _termina(s: obsidian, suf: obsidian) -> bool {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(suf)
+        if (n < m) { return false }
+        return ofs_str_eq(ofs_str_substr(s, n - m, m), suf)
+    }
+
+    vein _linhas(s: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge n = ofs_str_len(s)
+        forge ini = 0
+        forge i = 0
+        while (i < n) {
+            if (ofs_str_char_at(s, i) == 10) {
+                ofs_array_push(out, ofs_str_substr(s, ini, i - ini))
+                ini = i + 1
+            }
+            i++
+        }
+        if (n > ini) { ofs_array_push(out, ofs_str_substr(s, ini, n - ini)) }
+        return out
+    }
+
+    vein _extensao(p: obsidian) -> obsidian {
+        forge nome = paths.nome_base(p)
+        forge k = ofs_str_len(nome) - 1
+        while (k > 0) {
+            if (ofs_str_char_at(nome, k) == 46) { return utf8.lower(ofs_str_substr(nome, k + 1, ofs_str_len(nome) - k - 1)) }
+            k--
+        }
+        return ""
+    }
+
+    vein _radical(p: obsidian) -> obsidian {
+        forge nome = paths.nome_base(p)
+        forge k = ofs_str_len(nome) - 1
+        while (k > 0) {
+            if (ofs_str_char_at(nome, k) == 46) { return ofs_str_substr(nome, 0, k) }
+            k--
+        }
+        return nome
+    }
+
+    // pasta do jogo: o proprio caminho se for pasta, senao a pasta do arquivo
+    vein _base(game_path: obsidian) -> obsidian {
+        if (paths.eh_arquivo(game_path)) { return paths.pai(game_path) }
+        return game_path
+    }
+
+    // separa em no maximo n partes pelo separador '|' (splitn)
+    vein _partes(s: obsidian, n: stone) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge ini = 0
+        forge i = 0
+        while (i < ofs_str_len(s) && ofs_array_len(out) < n - 1) {
+            if (ofs_str_char_at(s, i) == 124) {
+                ofs_array_push(out, ofs_str_substr(s, ini, i - ini))
+                ini = i + 1
+            }
+            i++
+        }
+        ofs_array_push(out, ofs_str_substr(s, ini, ofs_str_len(s) - ini))
+        return out
+    }
+
+    // comando do extrator C# com a pasta de execucao, pronto para sh -c
+    vein _cmd_unity(args: obsidian) -> obsidian {
+        return "cd " + paths.aspas(paths.app_root() + "/unity_static_extractor") + " && exec " + unity_extractor.get_unity_extractor_command() + " " + args
+    }
+
+    // ---------- fontes curadas e download ----------
+
+    vein curated_font_names() -> Array<obsidian> {
+        return FONTES_NOME
+    }
+
+    // baixa uma fonte curada (curl) para $XDG_DATA_HOME/tbx_translator/fonts; devolve o caminho
+    vein download_font(nome: obsidian, url: obsidian) -> obsidian {
+        forge raiz = env.get("XDG_DATA_HOME")
+        if (ofs_str_len(raiz) == 0) { raiz = env.get("HOME") + "/.local/share" }
+        forge pasta = raiz + "/tbx_translator/fonts"
+        paths.criar_pasta(pasta)
+        forge arq = pasta + "/" + _replace_todos(nome, " ", "_") + ".ttf"
+        forge r = process.run("curl", ["-fsSL", "-A", "TBX-Translator/1.0", "-o", arq, url])
+        if (r.exit_code != 0) { throw "HTTP Erro ao baixar " + nome + " (curl " + ofs_stone_to_obsidian(r.exit_code) + ")" }
+        return arq
+    }
+
+    vein _replace_todos(s: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        if (ofs_str_len(de) == 0) { return s }
+        forge out = ""
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(de)
+        forge pos = 0
+        forge k = _find(s, de, 0)
+        while (k >= 0) {
+            out = out + ofs_str_substr(s, pos, k - pos) + para
+            pos = k + m
+            k = _find(s, de, pos)
+        }
+        return out + ofs_str_substr(s, pos, n - pos)
+    }
+
+    // ---------- Ren'Py ----------
+
+    // fontes desempacotadas em game/ (copia para tbx_temp_fonts); caminhos relativos ao game
+    vein scan_unpacked_renpy_fonts(game_dir: obsidian) -> Array<obsidian> {
+        forge out_dir = game_dir + "/tbx_temp_fonts"
+        paths.criar_pasta(out_dir)
+        forge fontes: Array<obsidian> = []
+        forge linhas = fs.walk(game_dir)
+        forge k = 0
+        while (k < ofs_array_len(linhas)) {
+            forge arq = ofs_array_get(linhas, k)
+            k++
+            if (_comeca(arq, out_dir + "/")) { continue }
+            forge ext = _extensao(arq)
+            if (!(ofs_str_eq(ext, "ttf") || ofs_str_eq(ext, "otf") || ofs_str_eq(ext, "woff") || ofs_str_eq(ext, "woff2"))) { continue }
+            if (!_comeca(arq, game_dir + "/")) { continue }
+            forge rel = ofs_str_substr(arq, ofs_str_len(game_dir) + 1, ofs_str_len(arq) - ofs_str_len(game_dir) - 1)
+            paths.copia_arquivo(arq, out_dir + "/" + paths.nome_base(arq))
+            ofs_array_push(fontes, rel)
+        }
+        sort.obsidians(fontes)
+        forge unicos: Array<obsidian> = []
+        k = 0
+        while (k < ofs_array_len(fontes)) {
+            if (ofs_array_len(unicos) == 0 || !ofs_str_eq(ofs_array_get(unicos, ofs_array_len(unicos) - 1), ofs_array_get(fontes, k))) { ofs_array_push(unicos, ofs_array_get(fontes, k)) }
+            k++
+        }
+        return unicos
+    }
+
+    // varredura de fontes do Ren'Py (desempacotadas; depois o dumper de runtime)
+    vein scan_renpy_fonts(game_path: obsidian) -> Array<obsidian> {
+        forge base_dir = game_path
+        forge executavel = game_path
+        if (paths.eh_arquivo(game_path)) {
+            base_dir = paths.pai(game_path)
+        } else {
+            executavel = base_dir + "/" + paths.nome_base(base_dir)
+        }
+        if (!paths.existe(executavel)) {
+            forge nomes = paths.listar(base_dir)
+            forge k = 0
+            while (k < ofs_array_len(nomes)) {
+                forge p = base_dir + "/" + ofs_array_get(nomes, k)
+                k++
+                if (paths.eh_arquivo(p)) {
+                    forge ext = _extensao(p)
+                    if (ofs_str_eq(ext, "sh") || ofs_str_eq(ext, "x86_64")) {
+                        executavel = p
+                        break
+                    }
+                }
+            }
+        }
+        if (!paths.existe(executavel)) {
+            throw "Executável do Ren'Py não encontrado. Selecione o executável do jogo (.exe / .sh) em vez da pasta."
+        }
+        forge game_dir = base_dir + "/game"
+        if (!paths.existe(game_dir)) { throw "Pasta 'game' não encontrada." }
+
+        forge desempacotadas = scan_unpacked_renpy_fonts(game_dir)
+        paths.remover_pasta(game_dir + "/tpg_temp_fonts")
+        paths.remover_arquivo(game_dir + "/tpg_fonts.json")
+        paths.remover_arquivo(game_dir + "/tpg_fonts.json.done")
+        paths.remover_arquivo(game_dir + "/tpg_font_dumper.rpy")
+        paths.remover_arquivo(game_dir + "/tpg_font_dumper.rpyc")
+        if (ofs_array_len(desempacotadas) > 0) { return desempacotadas }
+
+        forge dumper = game_dir + "/tbx_font_dumper.rpy"
+        fs.write(dumper, DUMPER_RPY)
+        forge json_path = game_dir + "/tbx_fonts.json"
+        paths.remover_arquivo(json_path)
+        forge pidfile = game_dir + "/tbx_font_pid.txt"
+        forge proc = renpy_extractor.spawn_renpy_hidden(executavel, pidfile)
+        if (proc.id < 0) { throw "Falha ao iniciar Ren'Py" }
+        forge espera = 0
+        while (!paths.existe(game_dir + "/tbx_fonts.json.done")) {
+            if (espera > 30) { break }
+            chrono.sleep_ms(500)
+            espera++
+        }
+        forge feito = paths.existe(game_dir + "/tbx_fonts.json.done")
+        renpy_extractor._matar(pidfile)
+        paths.remover_arquivo(dumper)
+        paths.remover_arquivo(game_dir + "/tbx_font_dumper.rpyc")
+        if (feito) {
+            paths.remover_arquivo(game_dir + "/tbx_fonts.json.done")
+        } else {
+            if (ofs_array_len(desempacotadas) > 0) { return desempacotadas }
+            forge log_r = base_dir + "/tbx_renpy.log"
+            forge detalhe = "sem detalhes no log do Ren'Py"
+            if (paths.eh_arquivo(log_r)) {
+                forge ls = _linhas(fs.read(log_r))
+                forge j = ofs_array_len(ls) - 1
+                while (j >= 0) {
+                    if (ofs_str_len(_aparar(ofs_array_get(ls, j))) > 0) { detalhe = ofs_array_get(ls, j); break }
+                    j--
+                }
+            }
+            throw "O jogo não concluiu a varredura de fontes. Detalhe: " + detalhe
+        }
+        if (!paths.eh_arquivo(json_path)) { throw "Arquivo JSON não gerado pelo motor." }
+        forge texto = fs.read(json_path)
+        paths.remover_arquivo(json_path)
+        api.preparar()
+        forge lk = api._trava_json()
+        lk.lock()
+        forge raiz = json.parse(texto)
+        forge extra: Array<obsidian> = []
+        if (raiz < 0 || !json.is_arr(raiz)) {
+            json.reset()
+            lk.unlock()
+            throw "JSON inválido: fontes do Ren'Py"
+        }
+        forge q = 0
+        while (q < json.len(raiz)) {
+            forge item = json.at(raiz, q)
+            if (item >= 0 && json.is_str(item)) { ofs_array_push(extra, json.as_str(item)) }
+            q++
+        }
+        json.reset()
+        lk.unlock()
+        forge k = 0
+        while (k < ofs_array_len(extra)) {
+            ofs_array_push(desempacotadas, ofs_array_get(extra, k))
+            k++
+        }
+        sort.obsidians(desempacotadas)
+        forge unicos2: Array<obsidian> = []
+        k = 0
+        while (k < ofs_array_len(desempacotadas)) {
+            if (ofs_array_len(unicos2) == 0 || !ofs_str_eq(ofs_array_get(unicos2, ofs_array_len(unicos2) - 1), ofs_array_get(desempacotadas, k))) { ofs_array_push(unicos2, ofs_array_get(desempacotadas, k)) }
+            k++
+        }
+        return unicos2
+    }
+
+    // copia a fonte do usuario para o caminho do jogo (com backup do original, uma vez)
+    vein inject_renpy_individual(game_path: obsidian, user_font_path: obsidian, target_internal_path: obsidian) -> void {
+        forge base_dir = _base(game_path)
+        forge game_dir = base_dir + "/game"
+        if (!paths.existe(game_dir)) { throw "Pasta 'game' não encontrada." }
+        forge alvo = game_dir + "/" + target_internal_path
+        paths.criar_pasta(paths.pai(alvo))
+        if (paths.existe(alvo)) {
+            forge backup = game_dir + "/" + target_internal_path + ".tbx_backup"
+            if (!paths.existe(backup)) { paths.copia_arquivo(alvo, backup) }
+        }
+        paths.copia_arquivo(user_font_path, alvo)
+    }
+
+    // ---------- Unity ----------
+
+    // fontes EMBEDDED|TMP do extrator C# (font-scan)
+    vein scan_unity_fonts(game_path: obsidian) -> Array<obsidian> {
+        forge base_dir = _base(game_path)
+        forge r = process.run("sh", ["-c", _cmd_unity("font-scan " + paths.aspas(base_dir))])
+        if (r.exit_code != 0) { throw "Extrator UABEA falhou: " + _aparar(r.stderr) }
+        forge fontes: Array<obsidian> = []
+        forge linhas = _linhas(r.stdout)
+        forge k = 0
+        while (k < ofs_array_len(linhas)) {
+            forge l = ofs_array_get(linhas, k)
+            k++
+            if (_comeca(l, "[FONT_SCAN] ")) {
+                forge partes = _partes(ofs_str_substr(l, 12, ofs_str_len(l) - 12), 4)
+                if (ofs_array_len(partes) == 4 && (ofs_str_eq(ofs_array_get(partes, 0), "EMBEDDED") || ofs_str_eq(ofs_array_get(partes, 0), "TMP"))) {
+                    ofs_array_push(fontes, ofs_array_get(partes, 0) + "|" + ofs_array_get(partes, 1) + "|" + ofs_array_get(partes, 2) + "|" + ofs_array_get(partes, 3))
+                }
+            }
+        }
+        return fontes
+    }
+
+    // injeta uma fonte em um asset Unity (font-inject); throw se nao houver [SUCCESS]
+    vein inject_unity_individual(game_path: obsidian, user_font_path: obsidian, target_internal_path: obsidian) -> void {
+        forge partes = _partes(target_internal_path, 3)
+        if (ofs_array_len(partes) != 3) { throw "Formato de fonte Unity inválido." }
+        forge localizador = ofs_array_get(partes, 0) + "|" + ofs_array_get(partes, 2)
+        forge base_dir = _base(game_path)
+        forge r = process.run("sh", ["-c", _cmd_unity("font-inject " + paths.aspas(base_dir) + " " + paths.aspas(localizador) + " " + paths.aspas(ofs_array_get(partes, 1)) + " " + paths.aspas(user_font_path))])
+        if (!ofs_str_contains(r.stdout, "[SUCCESS]")) { throw "Falha na injeção C#:\n" + r.stdout }
+    }
+
+    // extrai a fonte original de um asset Unity (font-export); devolve o caminho
+    vein export_unity_original_font(game_path: obsidian, target_internal_path: obsidian) -> obsidian {
+        forge partes = _partes(target_internal_path, 3)
+        if (ofs_array_len(partes) != 3) { throw "Formato de fonte Unity inválido." }
+        forge base_dir = _base(game_path)
+        forge saida = base_dir + "/tbx_temp_fonts"
+        forge localizador = ofs_array_get(partes, 0) + "|" + ofs_array_get(partes, 2)
+        forge r = process.run("sh", ["-c", _cmd_unity("font-export " + paths.aspas(base_dir) + " " + paths.aspas(localizador) + " " + paths.aspas(saida))])
+        if (r.exit_code != 0 || !ofs_str_contains(r.stdout, "[SUCCESS]")) { throw "Falha ao extrair fonte com UABEA:\n" + r.stdout }
+        return _apos_success(r.stdout, "UABEA não retornou o arquivo extraído.")
+    }
+
+    // caminho apos "[SUCCESS] " na saida, ou throw com a mensagem
+    vein _apos_success(texto: obsidian, msg: obsidian) -> obsidian {
+        forge linhas = _linhas(texto)
+        forge k = 0
+        while (k < ofs_array_len(linhas)) {
+            forge l = ofs_array_get(linhas, k)
+            k++
+            if (_comeca(l, "[SUCCESS] ")) { return ofs_str_substr(l, 10, ofs_str_len(l) - 10) }
+        }
+        throw msg
+    }
+
+    // previa do atlas TMP (tmp-atlas-export). DESVIO: devolve o PPM, sem conversao para PNG.
+    vein export_tmp_atlas_preview(game_path: obsidian, asset_path: obsidian, path_id: obsidian) -> obsidian {
+        forge base_dir = _base(game_path)
+        forge saida = base_dir + "/tbx_temp_fonts"
+        forge r = process.run("sh", ["-c", _cmd_unity("tmp-atlas-export " + paths.aspas(base_dir) + " " + paths.aspas(asset_path) + " " + paths.aspas(path_id) + " " + paths.aspas(saida))])
+        if (r.exit_code != 0 || !ofs_str_contains(r.stdout, "[SUCCESS]")) { throw _aparar(r.stdout) }
+        return _apos_success(r.stdout, "UABEA não retornou a prévia do atlas.")
+    }
+
+    // ---------- Godot ----------
+
+    // fontes .ttf/.otf do pck do jogo
+    vein scan_godot_fonts(game_path: obsidian) -> Array<obsidian> {
+        forge pck = godot_extractor.locate_pck(game_path)
+        forge arq = godot_pck.read_pck_header(pck)
+        forge fontes: Array<obsidian> = []
+        forge k = 0
+        while (k < ofs_array_len(arq.files)) {
+            forge p = ofs_array_get(arq.files, k).path
+            k++
+            if (_termina(utf8.lower(p), ".ttf") || _termina(utf8.lower(p), ".otf")) { ofs_array_push(fontes, p) }
+        }
+        return fontes
+    }
+
+    // gera um .pck de patch com a fonte do usuario no caminho interno
+    vein inject_godot_individual(game_path: obsidian, user_font_path: obsidian, target_internal_path: obsidian) -> void {
+        forge pck = godot_extractor.locate_pck(game_path)
+        forge patch = paths.pai(pck) + "/" + _radical(pck) + "_TBX_Font_Patch.pck"
+        forge nomes: Array<obsidian> = [target_internal_path]
+        forge origens: Array<obsidian> = [user_font_path]
+        godot_pck.create_patch_pck(patch, nomes, origens)
+    }
+}

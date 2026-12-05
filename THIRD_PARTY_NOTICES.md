@@ -15,3 +15,8 @@ do TBX Translator que os inclua.
 
 As cópias integrais das licenças dos componentes incluídos permanecem nos seus
 respectivos diretórios, pacotes originais ou repositórios indicados acima.
+
+## Fontes da interface (versão OFS)
+
+- `assets/fonts/Ubuntu-Light.ttf` — Ubuntu Font Family, Ubuntu Font Licence 1.0 (`assets/fonts/Ubuntu-UFL.txt`). A mesma fonte padrão do egui, usada pela versão Rust.
+- `assets/fonts/Hack-Regular.ttf` — Hack, licença MIT e Bitstream Vera (`assets/fonts/Hack-LICENSE.txt`).

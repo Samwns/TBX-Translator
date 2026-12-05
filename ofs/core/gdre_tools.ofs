@@ -1,0 +1,179 @@
+// TBX Translator (OFS) - wrapper do GDRE Tools (gdsdecomp) em modo headless.
+// Porte de src/gdre_tools.rs. Tudo por process.run (o gdre e um executavel externo).
+//
+// Desvios:
+//   - process.run nao tem cwd: rodamos por `sh -c "cd <dir> && exec ..."`.
+//   - o cwd temporario vem de `mktemp -d` (o Rust usava temp_dir + pid).
+//   - Result<_, String> vira throw; "Option<PathBuf>" vira "" quando nao acha.
+
+attach {process}
+attach {fs}
+attach {F:paths.ofs}
+
+namespace gdre_tools {
+
+    // nome do executavel nesta plataforma (Linux)
+    vein _nome_exe() -> obsidian {
+        return "gdre_tools.x86_64"
+    }
+
+    // Localiza o gdre_tools (locate). Ordem: TBX_GDRE_TOOLS, pasta do app, third_party/releases, PATH.
+    // Devolve "" se nao achar.
+    vein locate() -> obsidian {
+        forge custom = env.get("TBX_GDRE_TOOLS")
+        if (ofs_str_len(custom) > 0 && paths.eh_arquivo(custom)) { return custom }
+        forge nome = _nome_exe()
+        forge raiz = paths.app_root()
+        forge candidatos: Array<obsidian> = [
+            raiz + "/" + nome,
+            raiz + "/third_party/releases/" + nome,
+            raiz + "/../third_party/releases/" + nome,
+            fs.cwd() + "/third_party/releases/" + nome
+        ]
+        forge k = 0
+        while (k < ofs_array_len(candidatos)) {
+            forge c = ofs_array_get(candidatos, k)
+            if (paths.eh_arquivo(c)) { return c }
+            k++
+        }
+        // PATH
+        return fs.which(nome)
+    }
+
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && (ofs_str_char_at(s, a) == 10 || ofs_str_char_at(s, a) == 13 || ofs_str_char_at(s, a) == 32)) { a++ }
+        forge b = n
+        while (b > a && (ofs_str_char_at(s, b - 1) == 10 || ofs_str_char_at(s, b - 1) == 13 || ofs_str_char_at(s, b - 1) == 32)) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    // ultimas `linhas` linhas uteis (sem % e sem WARNING), como tail() do Rust
+    vein tail(s: obsidian, linhas: stone) -> obsidian {
+        forge uteis: Array<obsidian> = []
+        forge n = ofs_str_len(s)
+        forge ini = 0
+        forge i = 0
+        while (i <= n) {
+            if (i == n || ofs_str_char_at(s, i) == 10) {
+                forge l = _aparar(ofs_str_substr(s, ini, i - ini))
+                if (ofs_str_len(l) > 0 && !ofs_str_contains(l, "%") && !ofs_str_contains(l, "WARNING")) {
+                    ofs_array_push(uteis, l)
+                }
+                ini = i + 1
+            }
+            i++
+        }
+        forge out = ""
+        forge comeco = ofs_array_len(uteis) - linhas
+        if (comeco < 0) { comeco = 0 }
+        forge k = comeco
+        while (k < ofs_array_len(uteis)) {
+            if (ofs_str_len(out) > 0) { out = out + "\n" }
+            out = out + ofs_array_get(uteis, k)
+            k++
+        }
+        return out
+    }
+
+    // Roda o gdre (--headless ...) num cwd dado (ou um temporario). Devolve stdout+stderr.
+    vein _executa(args: Array<obsidian>, cwd: obsidian) -> obsidian {
+        forge bin = locate()
+        if (ofs_str_len(bin) == 0) {
+            throw "GDRE Tools não encontrado. Coloque gdre_tools.x86_64 em third_party/releases ou defina TBX_GDRE_TOOLS."
+        }
+        forge dir = cwd
+        if (ofs_str_len(dir) == 0) {
+            dir = fs.temp_dir("tbx-gdre")
+            if (ofs_str_len(dir) == 0) { throw "Não foi possível criar pasta temporária para o GDRE Tools." }
+        }
+        forge cmd = "exec " + paths.aspas(bin) + " --headless"
+        forge k = 0
+        while (k < ofs_array_len(args)) {
+            cmd = cmd + " " + paths.aspas(ofs_array_get(args, k))
+            k++
+        }
+        forge r = process.run("sh", ["-c", "cd " + paths.aspas(dir) + " && " + cmd])
+        forge combinado = r.stdout + "\n" + r.stderr
+        forge sucesso = r.exit_code == 0 || ofs_str_contains(combinado, "no errors detected") || ofs_str_contains(combinado, "operation complete") || ofs_str_contains(combinado, "Patched PCK file:") || ofs_str_contains(combinado, "Successfully")
+        forge fatal = ofs_str_contains(combinado, "Failed to open") || ofs_str_contains(combinado, "No valid paths provided") || ofs_str_contains(combinado, "ERROR: Failed")
+        if (fatal && !sucesso) {
+            throw "gdre_tools falhou: " + tail(combinado, 30)
+        }
+        return combinado
+    }
+
+    // extrai todos os arquivos do PCK/EXE para output_dir
+    vein extract(game: obsidian, output_dir: obsidian) -> void {
+        paths.criar_pasta(output_dir)
+        forge args: Array<obsidian> = ["--extract=" + game, "--output=" + output_dir]
+        forge log = _executa(args, "")
+        if (!ofs_str_contains(log, "no errors detected") && !ofs_str_contains(log, "Extraction operation complete")) {
+            throw "Extração gdre_tools com problemas: " + tail(log, 15)
+        }
+    }
+
+    // reinjeta arquivos (src -> res://dest) no PCK e, se embed_exe != "", no executavel
+    vein patch_embed(game: obsidian, srcs: Array<obsidian>, dests: Array<obsidian>, embed_exe: obsidian, output: obsidian) -> void {
+        forge args: Array<obsidian> = ["--pck-patch=" + game]
+        forge k = 0
+        while (k < ofs_array_len(srcs)) {
+            ofs_array_push(args, "--patch-file=" + ofs_array_get(srcs, k) + "=" + ofs_array_get(dests, k))
+            k++
+        }
+        if (ofs_str_len(embed_exe) > 0) { ofs_array_push(args, "--embed=" + embed_exe) }
+        ofs_array_push(args, "--output=" + output)
+        _executa(args, "")
+        if (!paths.eh_arquivo(output)) { throw "gdre_tools não gerou o arquivo de saída do patch." }
+    }
+
+    // project.binary -> project.godot (gravado ao lado; o gdre grava no cwd, entao rodamos la)
+    vein bin_to_txt(input: obsidian) -> obsidian {
+        forge pai = paths.pai(input)
+        forge args: Array<obsidian> = ["--bin-to-txt=" + input]
+        _executa(args, pai)
+        forge saida = _trocar_extensao(input, "godot")
+        if (!paths.eh_arquivo(saida)) { throw "bin-to-txt não gerou " + saida }
+        return saida
+    }
+
+    // project.godot -> project.binary
+    vein txt_to_bin(input: obsidian) -> obsidian {
+        forge pai = paths.pai(input)
+        forge args: Array<obsidian> = ["--txt-to-bin=" + input]
+        _executa(args, pai)
+        forge saida = _trocar_extensao(input, "binary")
+        if (!paths.eh_arquivo(saida)) { throw "txt-to-bin não gerou " + saida }
+        return saida
+    }
+
+    // compila .gd para .gdc; version "" = sem forcar versao do bytecode
+    vein compile_gd(input: obsidian, bytecode_version: obsidian) -> obsidian {
+        forge args: Array<obsidian> = ["--compile=" + input]
+        if (ofs_str_len(bytecode_version) > 0) { ofs_array_push(args, "--force-bytecode-version=" + bytecode_version) }
+        _executa(args, "")
+        forge saida = _trocar_extensao(input, "gdc")
+        if (!paths.eh_arquivo(saida)) { throw "Compilação não gerou " + saida }
+        return saida
+    }
+
+    vein version() -> obsidian {
+        forge bin = locate()
+        if (ofs_str_len(bin) == 0) { return "" }
+        forge r = process.run(bin, ["--version"])
+        return tail(r.stdout, 1)
+    }
+
+    // troca a extensao do caminho (Path::with_extension)
+    vein _trocar_extensao(p: obsidian, ext: obsidian) -> obsidian {
+        forge n = ofs_str_len(p)
+        forge i = n - 1
+        while (i > 0) {
+            if (ofs_str_char_at(p, i) == 46) { return ofs_str_substr(p, 0, i) + "." + ext }
+            if (ofs_str_char_at(p, i) == 47) { break }
+            i--
+        }
+        return p + "." + ext
+    }
+}

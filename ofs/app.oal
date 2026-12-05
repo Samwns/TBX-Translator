@@ -1,0 +1,1661 @@
+// TBX Translator em OAL (desktop). Porte da interface de src/ui/ (Rust/egui), no mesmo
+// desenho: barra de titulo propria (title_bar.rs), abas segmentadas, telas de tabs/*.rs.
+// Logica em app.ofs e nos core/*.ofs.
+//
+// Telas (ordem = indice, a primeira e a inicial):
+//   0 principal (abas: 0 Traduzir, 1 Logs, 2 Ferramentas, 3 Configuracoes, 4 Editor,
+//   5 Injetor de fontes, 6 Central de atualizacoes), 1 selecionar_jogo, 2 motores, 3 alerta,
+//   4 cancelar, 5 sobrescrever, 6 temas, 7 tags, 8 info, 9 injecao_unity, 10 criar_patch,
+//   11 escolher, 12 changelog.
+// Cores: as do tema (@bar = crust, @surface = mantle, @surface_hi = surface0, @button =
+// surface1, @muted = overlay0, @fg = text, @accent, @badge = accent2) e as fixas do Rust.
+//
+// Rodar: ofs run app.oal (ou ofs build). Pasta de locales/sons: TBX_RAIZ (padrao: a pasta atual).
+
+desktop "TBX Translator"
+  size 880 620
+  min 700 580
+  resizable
+  frameless
+  // icone da janela (o mesmo do Rust, src/main.rs) e app_id do .desktop (packaging/linux)
+  icon "../assets/com.tbx.translator.png"
+  app_id "com.tbx.translator"
+  // mesmas fontes do egui (versao Rust): Ubuntu Light e Hack
+  font "../assets/fonts/Ubuntu-Light.ttf"
+  font_mono "../assets/fonts/Hack-Regular.ttf"
+
+use "core/tarefas.ofs"
+use "core/app_config.ofs"
+use "core/paths.ofs"
+use "core/i18n.ofs"
+use "core/themes.ofs"
+use "core/sound.ofs"
+use "core/updater.ofs"
+use "core/editor_ui.ofs"
+use "core/api.ofs"
+use "core/renpy_extractor.ofs"
+use "core/unity_extractor.ofs"
+use "core/godot_extractor.ofs"
+use "core/unreal_extractor.ofs"
+use "core/bepinex_installer.ofs"
+use "core/font_injector.ofs"
+use "app.ofs"
+
+app "TBX Translator" "org.ofs.tbxtranslator"
+
+key "Ctrl+Q" -> @quit
+key "Ctrl+O" -> app.abrir_seletor
+key "Ctrl+S" -> app.salvar_config
+key "Ctrl+E" -> app.abrir_editor
+key "Ctrl+R" -> app.iniciar
+key "Ctrl+1" -> app.ir_aba(0)
+key "Ctrl+2" -> app.ir_aba(1)
+key "Ctrl+3" -> app.ir_aba(2)
+key "Ctrl+4" -> app.ir_aba(3)
+
+on start -> app.iniciar_app()
+on frame -> app.quadro()
+on drop -> app.soltar(item)
+
+// ===================================================================== estilos
+// frame externo: margem da janela (12 px), borda, cantos e sombra do eframe
+style frame.moldura_app
+  fill @bg
+  border 1 @divider
+  curve 12
+  pad 1 1
+  gap 0
+  shadow 18
+// barra de titulo (render_custom_title_bar): crust, margem 14 x 8
+style frame.titulo
+  fill @bar
+  pad 14 8
+  gap 0
+  corners 12 12 0 0
+style text.logo
+  ink @fg
+  size 15
+  bold
+  icon 20
+  minh 32
+style button.janela
+  fill none
+  ink @muted
+  curve 4
+  size 16
+  minw 24
+  minh 24
+  pad 0 0
+  icon 16
+  hover fill #3a3b4b
+style button.fechar
+  fill none
+  ink #f38ba8
+  curve 4
+  size 14
+  minw 24
+  minh 24
+  pad 0 0
+  hover fill #5a3443
+// linha de destaque de 2 px (selection.bg_fill)
+style frame.destaque
+  fill @accent
+  pad 0 0
+  minh 2
+style frame.nav_gap
+  pad 0 0
+  gap 0
+  minh 1
+// navegacao (render_top_navigation_bar): mantle, margem 14 x 10, abas 100 x 32
+style frame.nav
+  fill @surface
+  pad 14 10
+  gap 0
+style button.aba_ini
+  fill @surface
+  ink @muted
+  corners 6 0 0 6
+  size 12
+  border 1 @divider
+  bold
+  icon 16
+  minw 100
+  minh 32
+  pad 2 0
+style button.aba_ini_on
+  fill @button
+  ink @fg
+  corners 6 0 0 6
+  size 12
+  border 1 @divider
+  bold
+  icon 16
+  minw 100
+  minh 32
+  pad 2 0
+style button.aba
+  fill @surface
+  ink @muted
+  corners 0
+  size 12
+  border 1 @divider
+  bold
+  icon 16
+  minw 100
+  minh 32
+  pad 2 0
+style button.aba_on
+  fill @button
+  ink @fg
+  corners 0
+  size 12
+  border 1 @divider
+  bold
+  icon 16
+  minw 100
+  minh 32
+  pad 2 0
+style button.aba_fim
+  fill @surface
+  ink @muted
+  corners 0 6 6 0
+  size 12
+  border 1 @divider
+  bold
+  icon 16
+  minw 100
+  minh 32
+  pad 2 0
+style button.aba_fim_on
+  fill @button
+  ink @fg
+  corners 0 6 6 0
+  size 12
+  border 1 @divider
+  bold
+  icon 16
+  minw 100
+  minh 32
+  pad 2 0
+// aba extra (Editor de Textos / Injetor de Fontes) ao lado das quatro
+style button.aba_extra
+  fill @surface_hi
+  ink @badge
+  curve 6
+  size 12
+  bold
+  icon 14
+  minh 32
+  pad 0 0
+style button.aba_extra_fontes
+  fill @surface_hi
+  ink @accent
+  curve 6
+  size 12
+  bold
+  icon 14
+  minh 32
+  pad 0 0
+// botao da central de atualizacoes (27 x 27, icone 15)
+style button.upd
+  fill @surface_hi
+  ink @fg
+  curve 5
+  icon 15
+  minw 27
+  minh 27
+  pad 0 0
+style button.upd_on
+  fill @button
+  ink @fg
+  curve 5
+  icon 15
+  minw 27
+  minh 27
+  pad 0 0
+style button.upd_novo
+  fill #314a3f
+  ink @fg
+  curve 5
+  icon 15
+  minw 27
+  minh 27
+  pad 0 0
+style text.versao
+  ink @muted
+  size 9
+style text.ponto
+  ink #f38ba8
+  size 12
+// ui.separator() abaixo da navegacao
+style frame.separador
+  fill @divider
+  pad 0 0
+  minh 1
+// corpo (Frame base, margem 16)
+style frame.corpo
+  pad 16 16
+  gap 8
+style frame.espaco60
+  pad 0 0
+  minh 55
+style frame.espaco2
+  pad 0 0
+  minh 2
+style frame.espaco4
+  pad 0 0
+  minh 0
+// ui.group(): borda surface0, cantos 6, margem 6
+style frame.grupo
+  fill none
+  border 1 @surface_hi
+  curve 6
+  pad 6 6
+  gap 6
+style frame.grupo_jogo
+  fill none
+  border 1 @surface_hi
+  curve 6
+  pad 6 2
+  gap 6
+style frame.coluna
+  pad 0 0
+  gap 3
+style frame.coluna_jogo
+  pad 0 0
+  gap 0
+style frame.linhas
+  pad 0 0
+  gap 2
+// Frame::group com fundo #181825 e margem 14 (Central de atualizacoes)
+style frame.cartao
+  fill #181825
+  border 1 @surface_hi
+  curve 6
+  pad 14 14
+  gap 8
+// console da aba Logs: #0b0b12, margem 10, cantos 6
+// lista de cartoes (ScrollArea: estica ate o fim da janela e rola por dentro)
+style frame.lista_ed
+  pad 0 0
+  gap 9
+// cartao do editor (ui.group do egui: borda surface0, cantos 6, margem 6)
+style frame.cartao_ed
+  border 1 @surface_hi
+  curve 6
+  pad 6 6
+  gap 1
+style text.ed_num
+  ink #6c7086
+  size 9
+style text.ed_chave
+  ink #cba6f7
+  size 9
+style text.ed_orig_rot
+  ink #939ab7
+  size 9
+style text.ed_orig
+  ink #f9e2af
+  size 13
+style text.ed_trad_rot
+  ink #a6e3a1
+  size 9
+// botao .small() do egui com fill #313244 e a borda inactive (surface1)
+style button.ed_copiar
+  fill #313244
+  border 1 #45475a
+  ink @fg
+  curve 6
+  size 13
+  icon 12
+  minh 16
+  pad 4 0
+// TextEdit de 2 linhas: fundo extreme_bg (#0a0a0a), borda surface1, cantos 6
+style editor.ed_trad
+  fill #0a0a0a
+  border 1 #45475a
+  ink @fg
+  curve 6
+  size 13
+  pad 4 4
+style frame.console
+  fill #0b0b12
+  curve 6
+  pad 10 4
+  gap 0
+  minh 35
+// textos
+style text.t
+  ink @fg
+  size 13
+style text.forte
+  ink @fg
+  size 13
+  bold
+style text.branco16
+  ink #ffffff
+  size 16
+  bold
+style text.branco17
+  ink #ffffff
+  size 17
+  bold
+style text.branco19
+  ink #ffffff
+  size 19
+  bold
+  icon 22
+style text.claro
+  ink #cdd6f4
+  size 13
+  bold
+style text.sub
+  ink #a6adc8
+  size 13
+style text.editor_msg
+  size 13
+  bold
+style text.titulo_roxo
+  ink #cba6f7
+  size 18
+style frame.espaco30
+  pad 0 0
+  minh 12
+style frame.espaco8
+  pad 0 0
+  minh 4
+style frame.espaco16
+  pad 0 0
+  minh 12
+style frame.espaco6
+  pad 0 0
+  minh 6
+style text.peq
+  ink #a6adc8
+  size 10
+style text.peq_forte
+  ink #a6adc8
+  size 10
+  bold
+  icon 14
+style text.mini
+  ink #6c7086
+  size 10
+style text.verde
+  ink #a6e3a1
+  size 13
+style text.verde_forte
+  ink #a6e3a1
+  size 13
+  bold
+style text.amarelo
+  ink #f9e2af
+  size 13
+style text.amarelo_peq
+  ink #f9e2af
+  size 10
+style text.azul_forte
+  ink #89b4fa
+  size 13
+  bold
+  icon 16
+style text.ok_peq
+  ink #a6e3a1
+  size 10
+  icon 14
+style text.erro_peq
+  ink #f38ba8
+  size 10
+  icon 14
+style text.icone13
+  ink #a6e3a1
+  size 10
+  icon 13
+style text.logmini
+  ink #a6e3a1
+  size 11
+  mono
+style text.logline
+  ink #cdd6f4
+  size 12
+  mono
+style text.aguardando
+  ink #6c7086
+  size 13
+// botoes do egui (Button::new / image_and_text): surface0, cantos 6, altura ~20
+style button.b
+  fill @surface_hi
+  ink @fg
+  curve 4
+  size 13
+  icon 14
+  minh 20
+  pad 6 0
+  hover fill @button
+style button.alterar
+  fill #45475a
+  ink #ffffff
+  curve 6
+  size 13
+  bold
+  minh 22
+  pad 6 0
+// botoes grandes da tela vazia (280 x 50)
+style button.nova
+  fill @accent
+  ink @surface
+  curve 8
+  size 18
+  bold
+  icon 24
+  minw 280
+  minh 50
+style button.editor_grande
+  fill @surface_hi
+  ink @fg
+  curve 8
+  size 16
+  bold
+  icon 24
+  minw 280
+  minh 50
+// acoes da aba Traduzir (altura 38, cantos 6)
+style button.principal
+  fill @accent
+  ink @surface
+  curve 6
+  size 14
+  bold
+  icon 18
+  minw 220
+  minh 38
+  pad 6 0
+style button.injetar
+  fill @accent
+  ink @surface
+  curve 6
+  size 14
+  bold
+  icon 18
+  minw 180
+  minh 38
+  pad 6 0
+style button.patch
+  fill @accent
+  ink @surface
+  curve 6
+  size 14
+  bold
+  icon 18
+  minw 160
+  minh 38
+  pad 6 0
+style button.editor
+  fill @surface_hi
+  ink @fg
+  curve 6
+  size 14
+  bold
+  icon 18
+  minw 200
+  minh 38
+  pad 6 0
+style button.engrenagem
+  fill @surface_hi
+  ink @fg
+  curve 6
+  icon 20
+  minw 38
+  minh 38
+  pad 0 0
+  minh 38
+  pad 0 0
+style button.cancelar
+  fill #f38ba8
+  ink #ffffff
+  curve 8
+  size 13
+  bold
+  icon 15
+  minh 40
+  pad 10 0
+// botoes verdes (Ferramentas, Configuracoes, Atualizacoes)
+style button.btn_verde
+  fill #a6e3a1
+  ink #11111b
+  curve 6
+  size 12
+  bold
+  minw 320
+  minh 36
+  pad 6 0
+  align left
+style button.salvar
+  fill @accent
+  ink @surface
+  curve 6
+  size 13
+  bold
+  minw 220
+  minh 36
+  pad 6 0
+  align left
+style button.baixar
+  fill #a6e3a1
+  ink #11111b
+  curve 4
+  size 13
+  bold
+  minw 260
+  minh 36
+// pilulas das sessoes de log (Frame 10 x 4, cantos 6)
+style button.sessao
+  fill #11111b
+  ink #a6adc8
+  curve 6
+  size 13
+  bold
+  minh 24
+  pad 10 0
+style button.sessao_on
+  fill #313244
+  ink #ffffff
+  curve 6
+  size 13
+  bold
+  minh 24
+  pad 10 0
+style button.sessao_x
+  fill #11111b
+  ink #a6adc8
+  corners 6 0 0 6
+  size 13
+  bold
+  minh 24
+  pad 10 0
+style button.sessao_x_on
+  fill #313244
+  ink #ffffff
+  corners 6 0 0 6
+  size 13
+  bold
+  minh 24
+  pad 10 0
+style button.fecha_sessao
+  fill #11111b
+  ink #f38ba8
+  corners 0 6 6 0
+  size 12
+  minh 24
+  minw 22
+  pad 3 0
+style button.fecha_sessao_on
+  fill #313244
+  ink #f38ba8
+  corners 0 6 6 0
+  size 12
+  minh 24
+  minw 22
+  pad 3 0
+// arquivos da barra lateral do editor
+// botoes da barra lateral do editor (Button do egui: borda surface1, cantos 6, largura do texto)
+style button.arquivo
+  fill none
+  ink #a6adc8
+  border 1 #45475a
+  curve 6
+  size 13
+  minh 19
+  pad 4 0
+  align left
+style button.arquivo_on
+  fill #313244
+  ink #ffffff
+  border 1 #45475a
+  curve 6
+  size 13
+  minh 19
+  pad 4 0
+  align left
+// linha vertical do SidePanel do editor
+style frame.vsep
+  fill #313244
+  pad 0 0
+  minh 1
+style button.salvar_verde
+  fill #a6e3a1
+  ink #11111b
+  curve 4
+  size 13
+  bold
+  icon 15
+  minh 22
+  pad 8 0
+style text.roxo_forte
+  ink #cba6f7
+  size 13
+  bold
+  icon 15
+// Discord e Ko-fi no canto de baixo; os 12 px extras compensam a moldura da janela.
+// Assim o alinhamento final coincide com o ui.max_rect() do Rust.
+style fab.social
+  fill @surface_hi
+  ink @fg
+  curve 6
+  icon 14
+  minw 26
+  minh 26
+  pad 18 14
+  gap 5
+// campos (TextEdit / ComboBox do egui)
+style select.combo
+  fill @surface_hi
+  ink @fg
+  pressed fill @button
+  curve 4
+  size 13
+  pad 6 2
+style select.combo_verde
+  fill @surface_hi
+  ink #a6e3a1
+  pressed fill @button
+  curve 4
+  size 13
+  bold
+  pad 6 2
+style input.campo
+  fill @bar
+  ink @fg
+  border 1 @surface_hi
+  curve 4
+  size 13
+  pad 6 2
+// Campo somente leitura do caminho, como o TextEdit bloqueado no Rust.
+style button.procurar_jogo
+  fill @accent
+  ink #ffffff
+  curve 6
+  size 13
+  bold
+  minw 100
+  minh 24
+  pad 6 0
+style frame.status_jogo
+  fill none
+  border 1 @surface_hi
+  curve 6
+  pad 6 4
+style text.status_ok
+  ink #a6e3a1
+  size 14
+  bold
+style text.status_erro
+  ink #f38ba8
+  size 14
+  bold
+style button.engine
+  fill @surface_hi
+  ink @fg
+  curve 8
+  size 16
+  bold
+  icon 24
+  minh 46
+style button.engine_on
+  fill @accent
+  ink @surface
+  curve 8
+  size 16
+  bold
+  icon 24
+  minh 46
+style button.confirmar_jogo
+  fill #6c7086
+  ink #ffffff
+  curve 6
+  size 16
+  bold
+  minw 400
+  minh 42
+style button.confirmar_jogo_ok
+  fill #a6e3a1
+  ink #1e1e2e
+  curve 6
+  size 16
+  bold
+  minw 400
+  minh 42
+style text.alerta_ok
+  ink #a6e3a1
+  size 12
+  bold
+style text.alerta_erro
+  ink #f38a9a
+  size 12
+  bold
+style text.confirmacao
+  ink #fab387
+  size 12
+  bold
+style text.modal_body
+  ink @fg
+  size 12
+style text.modal_heading
+  ink @fg
+  size 13
+  bold
+style button.modal_acao
+  fill @surface_hi
+  ink @fg
+  curve 4
+  size 11
+  pad 4 2
+style button.modal_perigo
+  fill @surface_hi
+  ink #f38ba8
+  curve 4
+  size 11
+  bold
+  pad 4 2
+style button.modal_ok
+  fill @surface_hi
+  ink #a6e3a1
+  curve 4
+  size 11
+  bold
+  pad 4 2
+style button.modal_folder
+  fill @surface_hi
+  ink @fg
+  curve 4
+  icon 16
+  pad 4 2
+  minw 32
+  minh 26
+style button.modal_radio
+  fill none
+  ink @fg
+  curve 4
+  size 12
+  pad 2 2
+style button.modal_radio_on
+  fill @surface_hi
+  ink @accent
+  curve 4
+  size 12
+  bold
+  pad 2 2
+style button.modal_primary
+  fill @accent
+  ink @surface
+  curve 6
+  size 12
+  bold
+  minw 100
+  minh 30
+  pad 6 4
+style button.modal_info
+  fill @surface_hi
+  ink @fg
+  curve 16
+  size 13
+  pad 10 5
+style button.tags_tab
+  fill #181825
+  ink #a6adc8
+  curve 4
+  size 12
+  pad 5 3
+style button.tags_tab_on
+  fill #89b4fa
+  ink #1e1e2e
+  curve 4
+  size 12
+  bold
+  pad 5 3
+style frame.tags_box
+  fill #11111b
+  border 1 #313244
+  curve 6
+  pad 6 4
+  minh 186
+style text.tags_list
+  ink #7f849c
+  size 11
+style card.tema
+  fill @surface_hi
+  curve 8
+  size 11
+style card.tema_ativo
+  fill #314a3f
+  curve 8
+  size 11
+style button.motor_tab
+  fill #181825
+  ink #a6adc8
+  curve 0
+  size 13
+  border 1 @divider
+  bold
+  icon 14
+  minw 90
+  minh 26
+  pad 4 0
+style button.motor_tab_on
+  fill #313244
+  ink #f9e2af
+  curve 6
+  size 13
+  border 1 @divider
+  bold
+  icon 14
+  minw 90
+  minh 26
+  pad 4 0
+style button.motor_tab_first
+  fill #181825
+  ink #a6adc8
+  corners 6 0 0 6
+  size 13
+  border 1 @divider
+  bold
+  icon 14
+  minw 90
+  minh 26
+  pad 4 0
+style button.motor_tab_first_on
+  fill #313244
+  ink #f9e2af
+  corners 6 0 0 6
+  size 13
+  border 1 @divider
+  bold
+  icon 14
+  minw 90
+  minh 26
+  pad 4 0
+style button.motor_tab_last
+  fill #181825
+  ink #a6adc8
+  corners 0 6 6 0
+  size 13
+  border 1 @divider
+  bold
+  icon 14
+  minw 90
+  minh 26
+  pad 4 0
+style button.motor_tab_last_on
+  fill #313244
+  ink #cdd6f4
+  corners 0 6 6 0
+  size 13
+  border 1 @divider
+  bold
+  icon 14
+  minw 90
+  minh 26
+  pad 4 0
+style frame.coluna_motor
+  pad 0 0
+  gap 4
+style button.info_motor
+  fill #313244
+  ink #cdd6f4
+  curve 4
+  size 11
+  minh 20
+  minw 24
+  pad 2 0
+style button.tags_motor
+  fill @accent
+  ink #ffffff
+  curve 6
+  size 13
+  bold
+  minw 292
+  minh 32
+  pad 6 0
+style button.log_toolbar
+  fill @surface_hi
+  ink @fg
+  curve 5
+  size 11
+  icon 14
+  minh 22
+  pad 4 0
+style button.config_small
+  fill @surface_hi
+  ink @fg
+  curve 6
+  size 13
+  icon 14
+  minh 22
+  pad 6 0
+style button.voltar_atualizacoes
+  fill @surface_hi
+  ink @fg
+  curve 6
+  size 12
+  icon 14
+  minh 20
+  pad 0 0
+style button.voltar_editor
+  fill @surface_hi
+  ink @fg
+  curve 6
+  size 12
+  icon 14
+  minh 20
+  pad 0 0
+style button.scan_fontes
+  fill #a6e3a1
+  ink #11111b
+  curve 6
+  size 12
+  icon 14
+  minh 20
+  pad 0 0
+style button.font_tab_first
+  fill @surface
+  ink @muted
+  corners 6 0 0 6
+  size 12
+  icon 14
+  minh 20
+  minw 65
+  pad 4 0
+style button.font_tab_first_on
+  fill #313244
+  ink #f9e2af
+  corners 6 0 0 6
+  size 12
+  icon 14
+  minh 20
+  minw 65
+  pad 4 0
+style button.font_tab
+  fill @surface
+  ink @muted
+  curve 0
+  size 12
+  icon 14
+  minh 20
+  minw 56
+  pad 4 0
+style button.font_tab_on
+  fill #313244
+  ink #cdd6f4
+  curve 0
+  size 12
+  icon 14
+  minh 20
+  minw 56
+  pad 4 0
+style button.font_tab_last
+  fill @surface
+  ink @muted
+  corners 0 6 6 0
+  size 12
+  icon 14
+  minh 20
+  minw 61
+  pad 4 0
+style button.font_tab_last_on
+  fill #313244
+  ink #cdd6f4
+  corners 0 6 6 0
+  size 12
+  icon 14
+  minh 20
+  minw 61
+  pad 4 0
+style text.aviso_cfg
+  ink #f9e2af
+  size 11
+style text.settings_label
+  ink #cdd6f4
+  size 12
+  bold
+style text.version_card_label
+  ink @fg
+  size 12
+  bold
+style text.version_card_value
+  ink @fg
+  size 12
+style toggle.chave
+  ink @fg
+  size 13
+  align left
+  pad 0 2
+
+// ===================================================================== principal
+screen principal pad=12 gap=0
+  frame.moldura_app fill
+    // ---- barra de titulo (arrasta a janela; - minimiza, quadrado maximiza, X fecha) ----
+    frame.titulo drag
+      row gap=4
+        text.logo "TBX TRANSLATOR" icon="../assets/com.tbx.translator.svg"
+        spacer
+        button.janela "-" -> @minimize
+        if app.janela_max()
+          button.janela icon="icones/restaurar.svg" -> @maximize
+        else
+          button.janela icon="icones/maximizar.svg" -> @maximize
+        button.fechar "X" -> @quit
+    frame.destaque
+    frame.nav_gap
+
+    // ---- abas segmentadas ----
+    frame.nav
+      row gap=-1
+        if app.aba_eh(0)
+          button.aba_ini_on app.rot_tab_traduzir() icon="../assets/folder_icon.svg" -> app.ir_aba(0)
+        else
+          button.aba_ini app.rot_tab_traduzir() icon="../assets/folder_icon.svg" -> app.ir_aba(0)
+        if app.aba_eh(1)
+          button.aba_on app.rot_tab_logs() icon="../assets/logs_icon.svg" -> app.ir_aba(1)
+        else
+          button.aba app.rot_tab_logs() icon="../assets/logs_icon.svg" -> app.ir_aba(1)
+        if app.aba_eh(2)
+          button.aba_on app.rot_tab_tools() icon="../assets/tools_icon.svg" -> app.ir_aba(2)
+        else
+          button.aba app.rot_tab_tools() icon="../assets/tools_icon.svg" -> app.ir_aba(2)
+        if app.aba_eh(3)
+          button.aba_fim_on app.rot_tab_config() icon="../assets/settings_icon.svg" -> app.ir_aba(3)
+        else
+          button.aba_fim app.rot_tab_config() icon="../assets/settings_icon.svg" -> app.ir_aba(3)
+        if app.aba_eh(4)
+          text.t "" width=12
+          button.aba_extra "Editor de Textos" icon="../assets/tools_icon.svg" -> app.ir_aba(4)
+        if app.aba_eh(5)
+          text.t "" width=12
+          button.aba_extra_fontes "Injetor de Fontes" icon="../assets/font_icon.svg" -> app.ir_aba(5)
+        spacer
+        if app.upd_tem_nova()
+          button.upd_novo "" icon="../assets/update_icon.svg" hint=app.L("central_atualizacoes") -> app.ir_atualizacoes
+        else
+          if app.aba_eh(6)
+            button.upd_on "" icon="../assets/update_icon.svg" hint=app.L("central_atualizacoes") -> app.ir_atualizacoes
+          else
+            button.upd "" icon="../assets/update_icon.svg" hint=app.L("central_atualizacoes") -> app.ir_atualizacoes
+        if app.upd_nao_lida_on()
+          text.ponto "●"
+        text.t "" width=6
+        text.versao app.versao_rotulo()
+    frame.separador
+
+    // ---- corpo ----
+    frame.corpo fill
+      // ======================== Traduzir (tabs/translate.rs)
+      if app.aba_eh(0)
+        if app.sem_jogo()
+          frame.espaco60
+          row
+            spacer
+            button.nova "Iniciar Nova Tradução" icon="../assets/history_icon.svg" -> app.abrir_seletor
+            spacer
+          frame.espaco2
+          row
+            spacer
+            button.editor_grande app.L("abrir_editor") icon="../assets/edit_icon.svg" -> app.abrir_editor
+            spacer
+        else
+          frame.grupo_jogo
+            row
+              frame.coluna_jogo
+                text.claro app.rot_jogo_sel()
+                text.peq app.caminho()
+                if app.tem_status()
+                  row gap=4
+                    if app.detectado()
+                      text.icone13 "" icon="../assets/check_icon.svg"
+                      if app.motor_eh_renpy()
+                        text.ok_peq app.status_texto() icon="../assets/renpy_icon.svg"
+                      if app.motor_eh_unity()
+                        text.ok_peq app.status_texto() icon="../assets/unity_icon.svg"
+                      if app.motor_eh_godot()
+                        text.ok_peq app.status_texto() icon="../assets/godot_icon.svg"
+                      if app.motor_eh_unreal()
+                        text.ok_peq app.status_texto() icon="../assets/unreal_icon.svg"
+                    else
+                      if app.motor_eh_renpy()
+                        text.erro_peq app.status_texto() icon="../assets/renpy_icon.svg"
+                      if app.motor_eh_unity()
+                        text.erro_peq app.status_texto() icon="../assets/unity_icon.svg"
+                      if app.motor_eh_godot()
+                        text.erro_peq app.status_texto() icon="../assets/godot_icon.svg"
+                      if app.motor_eh_unreal()
+                        text.erro_peq app.status_texto() icon="../assets/unreal_icon.svg"
+              button.alterar "Alterar Jogo" -> app.abrir_seletor
+
+          // idiomas e pasta de traducao (ui.columns(3))
+          frame.grupo
+            row gap=8
+              frame.coluna
+                text.peq app.L("idioma_orig")
+                select.combo value=app.origem_idx() from app.origens -> app.set_origem(item)
+              frame.coluna
+                text.peq app.L("idioma_alvo")
+                select.combo value=app.alvo_idx() from app.alvos -> app.set_alvo(item)
+              frame.coluna
+                text.peq app.rot_pasta_exemplo()
+                input.campo value=app.pasta() -> app.definir_pasta(item)
+
+          if app.motor_eh_godot()
+            frame.grupo
+              text.verde_forte "Instalação Godot"
+              row gap=8
+                text.t "Estratégia:"
+                select.combo value=app.estr_godot_idx() from app.estr_godot width=220 -> app.set_estr_godot(item)
+              if app.tem_slots()
+                row gap=8
+                  text.t "Slot do jogo:"
+                  select.combo value=app.slots_idx() from app.slots width=160 -> app.set_slot(item)
+                text.peq app.rot_slots_nativos()
+              else
+                text.amarelo_peq "Nenhum .translation nativo detectado; Automático usará Patch direto."
+          if app.motor_eh_unreal()
+            frame.grupo
+              text.verde_forte "Configuração Unreal Engine"
+              row gap=8
+                text.t "Estratégia:"
+                select.combo value=app.estr_unreal_idx() from app.estr_unreal width=380 -> app.set_estr_unreal(item)
+              text.peq "A tradução estática cria um arquivo Mod nativo que o jogo carrega sem a necessidade de instalar hookers na pasta do executável."
+
+          if app.mostra_progresso()
+            progress bar permil=app.pm_progresso() text=app.pct_texto()
+
+          // acoes (horizontal_wrapped)
+          if app.rodando_atual()
+            row wrap
+              button.cancelar "CANCELAR TRADUÇÃO" icon="../assets/stop_icon.svg" -> app.pedir_cancelar
+          else
+            row wrap gap=16
+              button.principal app.rot_iniciar() -> app.iniciar
+              if app.tem_injecao()
+                button.injetar app.L("inj_trad") icon="../assets/inject_icon.svg" -> app.injetar
+              if app.tem_traducao_hoje()
+                button.patch app.L("criar_patch") icon="../assets/language_icon.svg" -> app.abrir_patch
+              button.editor app.L("abrir_editor") icon="../assets/edit_icon.svg" -> app.abrir_editor
+              button.engrenagem "" icon="../assets/settings_icon.svg" -> app.abrir_motores
+
+          frame.espaco6
+
+          // ultimos eventos (estica ate o fim da janela)
+          frame.grupo fill
+            row gap=4
+              text.peq_forte "Últimos eventos:" icon="../assets/history_icon.svg"
+              spacer
+              button.b "Ver todos os logs" icon="../assets/arrow_right_icon.svg" -> app.ir_aba(1)
+            table from app.resumo height=132 console size=11 ink=item.cor
+              col "Eventos" field=item.texto
+
+      // ======================== Logs (tabs/logs.rs)
+      if app.aba_eh(1)
+        row gap=8
+          text.branco16 "Console de Eventos"
+          spacer
+          button.log_toolbar "Copiar logs" icon="../assets/copy_icon.svg" -> app.copiar_log
+          button.log_toolbar "Limpar logs" icon="../assets/trash_icon.svg" -> app.limpar_log
+        row wrap gap=8
+          each from app.logabas
+            row gap=0
+              if item.ativa
+                if item.fechavel
+                  button.sessao_x_on item.nome -> app.ir_log(item)
+                  button.fecha_sessao_on "X" -> app.fechar_log(item)
+                else
+                  button.sessao_on item.nome -> app.ir_log(item)
+              else
+                if item.fechavel
+                  button.sessao_x item.nome -> app.ir_log(item)
+                  button.fecha_sessao "X" -> app.fechar_log(item)
+                else
+                  button.sessao item.nome -> app.ir_log(item)
+        frame.console fill
+          if app.log_vazio()
+            text.aguardando "Aguardando execução..."
+          else
+            table from app.log_vis height=400 console size=12 ink=item.cor
+              col "Eventos" field=item.texto
+
+      // ======================== Ferramentas (tabs/tools.rs)
+      if app.aba_eh(2)
+        frame.coluna
+          text.branco16 app.L("aba_tools")
+          text.sub app.L("ferramentas_desc")
+        frame.grupo width=520
+          row gap=8
+            text.azul_forte "Injetor de fontes:" icon="../assets/font_icon.svg"
+            text.sub app.L("fonte_info")
+          button.btn_verde app.L("btn_font") width=320 -> app.abrir_fontes
+
+      // ======================== Configuracoes (tabs/settings.rs)
+      if app.aba_eh(3)
+        text.branco16 app.L("config_geral")
+        frame.grupo width=440
+          row gap=8
+            text.settings_label app.L("idioma_app")
+            select.combo value=app.idioma_app_idx() from app.idiomas_app width=145 -> app.set_idioma_app(item)
+          row gap=8
+            text.settings_label "Motor de Tradução (API):"
+            select.combo_verde value=app.motor_api_idx() from app.motores_api width=160 -> app.set_motor_api(item)
+          if app.motor_deepl()
+            text.amarelo_peq "⚠ DeepL Free requer a variável de ambiente DEEPL_API_KEY."
+          toggle.chave app.L("ativar_multi") value=app.multi_on() -> app.set_multi(item)
+          if app.multi_on()
+            row gap=8
+              text.sub app.L("qtd_threads")
+              input.campo value=app.threads_texto() width=60 -> app.definir_threads(item)
+              text.mini "(Recomendado: 3; limite seguro: 4)"
+          toggle.chave app.L("efeitos_sonoros") value=app.sons_on() -> app.set_sons(item)
+            row gap=8
+              text.settings_label "Tema Visual (Cores):"
+              button.config_small app.rot_tema_botao() icon="../assets/brush_icon.svg" -> app.abrir_temas
+          row
+            button.config_small "Configurações extras dos motores..." icon="../assets/settings_icon.svg" -> app.abrir_motores
+          text.aviso_cfg app.L("aviso_ip")
+        frame.espaco4
+        row
+          button.salvar app.L("salvar_config") -> app.salvar_config_com_aviso
+
+      // ======================== Editor (tabs/editor.rs + editor_ui.rs)
+      if app.aba_eh(4)
+        row gap=8
+          button.voltar_editor "Voltar para tradução" icon="../assets/arrow_left_icon.svg" -> app.ir_aba(0)
+          text.branco16 "Editor Manual de Textos"
+        if app.editor_sem_arquivos()
+          frame.espaco30
+          row
+            spacer
+            if app.editor_tem_status()
+              text.editor_msg app.editor_status_texto() ink=app.editor_status_cor()
+            else
+              text.sub "Nenhum arquivo carregado no editor."
+            spacer
+        else
+          row gap=8
+            text.roxo_forte "Buscar:" icon="../assets/search_icon.svg"
+            input.campo value=app.editor_busca_texto() hint="Filtrar diálogos ou termos..." width=260 -> app.editor_buscar(item)
+            spacer
+            if app.editor_tem_status()
+              text.peq app.editor_status_texto() ink=app.editor_status_cor()
+            button.salvar_verde "Salvar arquivo" icon="../assets/save_icon.svg" -> app.salvar_editor
+          frame.separador
+          row top gap=8
+            frame.coluna width=240
+              text.azul_forte "Arquivos de tradução" icon="../assets/file_icon.svg"
+              row
+                if app.editor_em_tags()
+                  button.arquivo_on "Nomes/Tags do Jogo" -> app.editor_tags
+                else
+                  button.arquivo "Nomes/Tags do Jogo" -> app.editor_tags
+              frame.separador
+              each from editor_ui.arquivos
+                row
+                  if item.on
+                    button.arquivo_on item.rotulo -> app.editor_arquivo(item)
+                  else
+                    button.arquivo item.rotulo -> app.editor_arquivo(item)
+            frame.vsep width=1 fill
+            frame.coluna
+              if app.editor_em_tags()
+                text.titulo_roxo "Nomes e Tags Protegidas do Jogo"
+                text.peq "Adicione os nomes dos personagens ou termos específicos que você NÃO quer que sejam traduzidos. Exemplo:"
+                text.peq "PlayerName\nChest\nSword of Destiny"
+                editor value=app.editor_tags_texto() height=280 mono -> app.editor_definir_tags(item)
+              else
+                // um cartao por entrada (editor_ui.rs: ui.group com #n, chave, Original +
+                // Copiar, texto original e o campo de traducao de 2 linhas)
+                frame.lista_ed scroll
+                  each from editor_ui.linhas
+                    frame.cartao_ed
+                      row gap=6
+                        text.ed_num item.rotulo
+                        if item.tem_chave
+                          text.ed_chave item.chave
+                      row gap=6
+                        text.ed_orig_rot "Original:"
+                        button.ed_copiar "Copiar" icon="../assets/copy_icon.svg" -> app.editor_copiar(item)
+                      text.ed_orig item.original
+                      text.ed_trad_rot "Tradução:"
+                      editor.ed_trad value=item.traducao height=34 wrap -> editor_ui.alterar_linha(oal.edit_row, item)
+
+      // ======================== Injetor de fontes (tabs/font_injector.rs)
+      if app.aba_eh(5)
+        row gap=8
+          button.voltar_editor "Voltar para ferramentas" icon="../assets/arrow_left_icon.svg" -> app.ir_aba(2)
+          text.branco16 "Injetor & Testador de Fontes"
+        row gap=6
+          if app.fontes_eh(0)
+            button.font_tab_first_on "Ren'Py" icon="../assets/renpy_icon.svg" -> app.fontes_aba(0)
+          else
+            button.font_tab_first "Ren'Py" icon="../assets/renpy_icon.svg" -> app.fontes_aba(0)
+          if app.fontes_eh(1)
+            button.font_tab_on "Unity" icon="../assets/unity_icon.svg" -> app.fontes_aba(1)
+          else
+            button.font_tab "Unity" icon="../assets/unity_icon.svg" -> app.fontes_aba(1)
+          if app.fontes_eh(2)
+            button.font_tab_last_on "Godot" icon="../assets/godot_icon.svg" -> app.fontes_aba(2)
+          else
+            button.font_tab_last "Godot" icon="../assets/godot_icon.svg" -> app.fontes_aba(2)
+        frame.separador
+        row
+          button.scan_fontes "Escanear fontes do jogo" icon="../assets/search_icon.svg" -> app.fontes_escanear
+        text.peq app.fontes_msg_tela()
+        if app.fontes_count() > 0
+          frame.grupo fill
+            each from app.fontes
+              row gap=8
+                text.forte item.nome icon="../assets/font_icon.svg"
+                text.peq item.sub
+                spacer
+                button.b "Extrair" -> app.fontes_extrair(item)
+                button.b "Substituir" -> app.fontes_substituir(item)
+
+      // ======================== Central de atualizacoes (tabs/updates.rs)
+      if app.aba_eh(6)
+        row gap=16
+          button.voltar_atualizacoes app.L("voltar") icon="../assets/arrow_left_icon.svg" -> app.ir_aba(0)
+          text.branco19 app.L("central_atualizacoes") icon="../assets/update_icon.svg"
+        text.peq app.L("verificacao_automatica")
+        frame.cartao width=188
+          row gap=8
+            text.version_card_label app.L("versao_atual")
+            text.version_card_value app.versao_atual()
+            if app.upd_checando_on()
+              text.t app.L("buscando_atualizacoes")
+          if app.upd_tem_status()
+            text.verde app.upd_status_texto()
+        if !app.upd_tem_release() && !app.upd_checando_on()
+          text.sub app.L("verificacao_automatica")
+        if app.upd_tem_release()
+          frame.cartao
+            row
+              frame.coluna
+                if app.upd_tem_nova()
+                  text.branco17 app.upd_nome_texto() ink=#a6e3a1
+                else
+                  text.branco17 app.upd_nome_texto()
+                text.mini app.upd_tag_texto()
+              button.b app.L("abrir_release") -> app.abrir_release
+            if app.upd_tem_nova()
+              row
+                button.baixar app.L("baixar_instalar_reiniciar") enabled=app.pode_atualizar() -> app.baixar_atualizacao
+              if app.alguma_rodando()
+                text.amarelo_peq app.L("aguarde_traducoes")
+            else
+              text.verde app.L("nenhuma_atualizacao")
+          text.branco17 app.L("changelog")
+          frame.cartao fill
+            if app.upd_sem_corpo()
+              text.t app.L("changelog_vazio")
+            else
+              text.t app.upd_corpo_texto()
+
+    // Discord e Ko-fi presos no canto de baixo
+    fab.social icon="../assets/kofi_icon.svg" corner=bottom_right_row hint="Apoiar no Ko-fi" -> app.abrir_link(2)
+    fab.social icon="../assets/discord_icon.svg" corner=bottom_right_row hint="Entrar no Discord" -> app.abrir_link(1)
+
+  // ===================================================================== dialogos
+screen selecionar_jogo modal width=464 title="Selecionar Jogo" pad=0 gap=4
+  expanded
+  text.forte "Localização do Jogo:"
+  row gap=8
+    input.campo value=app.caminho_texto() width=338 enabled=false -> app.caminho_ui_noop(item)
+    button.procurar_jogo "Procurar..." icon="../assets/folder_icon.svg" width=100 -> app.procurar_jogo
+  frame.espaco16
+  frame.separador
+  frame.espaco8
+  toggle.chave "Detecção Automática da Engine" value=app.auto_on() -> app.alternar_auto(item)
+  if app.auto_off()
+    frame.espaco8
+    text.sub "Forçar Engine (Manual):"
+    frame.coluna
+      if app.motor_eh_renpy()
+        button.engine_on "Ren'Py" icon="../assets/renpy_icon.svg" width=450 -> app.forcar_motor(0)
+      else
+        button.engine "Ren'Py" icon="../assets/renpy_icon.svg" width=450 -> app.forcar_motor(0)
+      if app.motor_eh_unity()
+        button.engine_on "Unity" icon="../assets/unity_icon.svg" width=450 -> app.forcar_motor(1)
+      else
+        button.engine "Unity" icon="../assets/unity_icon.svg" width=450 -> app.forcar_motor(1)
+      if app.motor_eh_godot()
+        button.engine_on "Godot" icon="../assets/godot_icon.svg" width=450 -> app.forcar_motor(2)
+      else
+        button.engine "Godot" icon="../assets/godot_icon.svg" width=450 -> app.forcar_motor(2)
+      if app.motor_eh_unreal()
+        button.engine_on "Unreal Engine" icon="../assets/unreal_icon.svg" width=450 -> app.forcar_motor(3)
+      else
+        button.engine "Unreal Engine" icon="../assets/unreal_icon.svg" width=450 -> app.forcar_motor(3)
+  if app.tem_jogo()
+    frame.espaco16
+    frame.status_jogo width=450
+      row gap=4
+        if app.detectado()
+          text.icone13 "" icon="../assets/check_icon.svg"
+        if app.motor_eh_renpy()
+          if app.detectado()
+            text.status_ok app.status_texto() icon="../assets/renpy_icon.svg"
+          else
+            text.status_erro app.status_texto() icon="../assets/renpy_icon.svg"
+        if app.motor_eh_unity()
+          if app.detectado()
+            text.status_ok app.status_texto() icon="../assets/unity_icon.svg"
+          else
+            text.status_erro app.status_texto() icon="../assets/unity_icon.svg"
+        if app.motor_eh_godot()
+          if app.detectado()
+            text.status_ok app.status_texto() icon="../assets/godot_icon.svg"
+          else
+            text.status_erro app.status_texto() icon="../assets/godot_icon.svg"
+        if app.motor_eh_unreal()
+          if app.detectado()
+            text.status_ok app.status_texto() icon="../assets/unreal_icon.svg"
+          else
+            text.status_erro app.status_texto() icon="../assets/unreal_icon.svg"
+    frame.espaco16
+    if app.detectado()
+      button.confirmar_jogo_ok "Confirmar Jogo" icon="../assets/check_icon.svg" width=450 enabled=app.detectado() -> app.confirmar_jogo
+    else
+      button.confirmar_jogo "Confirmar Jogo" icon="../assets/check_icon.svg" width=450 enabled=app.detectado() -> app.confirmar_jogo
+
+screen motores modal width=354 title="Configurações Extras dos Motores" pad=0 gap=4
+  expanded
+  row gap=-1
+    if app.motores_eh(0)
+      button.motor_tab_first_on "Ren'Py" icon="../assets/renpy_icon.svg" -> app.motores_aba_set(0)
+    else
+      button.motor_tab_first "Ren'Py" icon="../assets/renpy_icon.svg" -> app.motores_aba_set(0)
+    if app.motores_eh(1)
+      button.motor_tab_on "Unity" icon="../assets/unity_icon.svg" -> app.motores_aba_set(1)
+    else
+      button.motor_tab "Unity" icon="../assets/unity_icon.svg" -> app.motores_aba_set(1)
+    if app.motores_eh(2)
+      button.motor_tab_last_on "Godot" icon="../assets/godot_icon.svg" -> app.motores_aba_set(2)
+    else
+      button.motor_tab_last "Godot" icon="../assets/godot_icon.svg" -> app.motores_aba_set(2)
+  frame.espaco8
+  if app.motores_eh(0)
+    frame.coluna_motor width=280
+      row gap=4
+        toggle.chave "Manter estrutura original na pasta tl" value=app.manter_on() -> app.set_manter(item)
+        button.info_motor "(i)" -> app.info(0)
+      frame.espaco4
+      toggle.chave "Proteger variáveis [nome]" value=app.preservar_on() -> app.set_preservar(item)
+      frame.espaco4
+      row gap=4
+        toggle.chave "Traduzir nomes dos personagens" value=app.nomes_on() -> app.set_nomes(item)
+        button.info_motor "(i)" -> app.info(1)
+      frame.espaco4
+      row gap=4
+        toggle.chave "Tradução pivô (Nativo -> Inglês -> Alvo)" value=app.pivo_on() -> app.set_pivo(item)
+        button.info_motor "(i)" -> app.info(2)
+  if app.motores_eh(1)
+    frame.coluna_motor width=280
+      text.azul_forte "Integração:"
+      text.t "Injeção Dinâmica: Usa UnityPy para extração e BepInEx (Hooking em Memória) para injeção."
+      frame.espaco8
+      text.azul_forte "Compatibilidade:"
+      text.t "Suporte universal a jogos Mono e IL2CPP (Mod BepInEx 6 Bleeding Edge)"
+      frame.espaco8
+      row gap=4
+        toggle.chave "Instalar BepInEx 6 (Bleeding Edge)" value=app.bep6_on() -> app.set_bep6(item)
+        button.info_motor "(i)" -> app.info(3)
+      frame.espaco8
+      row gap=4
+        toggle.chave "Substituir fonte do jogo (todas as fontes)" value=app.fontes_unity_on() -> app.set_fontes_unity(item)
+        button.info_motor "(i)" -> app.info(4)
+  if app.motores_eh(2)
+    frame.coluna_motor width=280
+      text.azul_forte "Integração:"
+      text.t "Extração de arquivos .pck, parsing de strings CSV e injetor automático."
+      frame.espaco8
+      row gap=4
+        toggle.chave "Tradução pivô (Nativo -> Inglês -> Alvo)" value=app.pivo_on() -> app.set_pivo(item)
+        button.info_motor "(i)" -> app.info(2)
+  frame.espaco16
+  frame.separador width=280
+  frame.espaco8
+  button.tags_motor "Gerenciar Nomes e Tags Protegidas..." width=292 -> app.abrir_tags
+
+screen alerta modal width=260 title=app.alerta_titulo_atual() pad=0 gap=4
+  expanded
+  if app.alerta_eh_erro()
+    text.alerta_erro app.alerta_texto_atual()
+  else
+    text.alerta_ok app.alerta_texto_atual()
+  row wrap
+    button.modal_acao "OK" -> app.fechar_alerta
+
+screen cancelar modal width=350 title="Aviso de Cancelamento" pad=0 gap=4
+  expanded
+  text.confirmacao "Você tem certeza que deseja cancelar a extração/tradução?"
+  text.modal_body "O processo será interrompido e arquivos pela metade podem ser gerados."
+  row wrap
+    button.modal_perigo "Sim, Cancelar" -> app.confirmar_cancelar
+    button.modal_acao "Não, Continuar" -> @back
+
+screen sobrescrever modal width=390 title="Pasta de Tradução Já Existe" pad=0 gap=4
+  expanded
+  text.modal_body app.sobrescrever_texto()
+  text.modal_body "O que você deseja fazer?"
+  row wrap
+    button.modal_perigo "Sobrescrever (Limpar)" -> app.sobrescrever_limpar
+    button.modal_ok "Atualizar (Manter Existente)" -> app.atualizar_existente
+    button.modal_acao app.L("cancelar") -> @back
+
+screen temas modal width=634 height=400 title="Escolha um tema visual" pad=0 gap=4
+  expanded
+  grid from app.temas columns=2 landscape=4 height=88
+    card.tema title=item.nome sub=item.sub image=item.preview size=11 -> app.aplicar_tema(item)
+    empty "Nenhum tema"
+
+screen tags modal width=514 title="Nomes e Tags Protegidas" pad=0 gap=4
+  expanded
+  row gap=4
+    if app.tags_eh(0)
+      button.tags_tab_on "Padrão (Global)" -> app.tags_aba_set(0)
+    else
+      button.tags_tab "Padrão (Global)" -> app.tags_aba_set(0)
+    if app.tags_eh(1)
+      button.tags_tab_on "Personalizada" -> app.tags_aba_set(1)
+    else
+      button.tags_tab "Personalizada" -> app.tags_aba_set(1)
+    if app.tags_eh(2)
+      button.tags_tab_on "Jogo Específico" -> app.tags_aba_set(2)
+    else
+      button.tags_tab "Jogo Específico" -> app.tags_aba_set(2)
+  if app.tags_eh(0)
+    text.peq "Tags padrão (esta lista é baseada no motor selecionado e não é modificável)."
+    frame.tags_box width=500
+      text.tags_list app.tags_padrao_texto()
+  if app.tags_eh(1)
+    toggle "Ativar tags personalizadas" value=app.tags_usa_pers_on() -> app.tags_usa_pers(item)
+    text "Sua lista global de tags. Aplicada em todos os jogos."
+    editor value=app.tags_pers_texto() height=186 wrap -> app.tags_pers_set(item)
+  if app.tags_eh(2)
+    toggle "Ativar tags do jogo" value=app.tags_usa_jogo_on() -> app.tags_usa_jogo(item)
+    text "Lista salva na pasta do jogo selecionado."
+    row
+      button "Escanear (.rpy)" icon="../assets/search_icon.svg" -> app.escanear_personagens
+      button "Importar" icon="../assets/folder_icon.svg" -> app.importar_tags
+      button "Exportar" icon="../assets/save_icon.svg" -> app.exportar_tags
+    editor value=app.tags_jogo_texto() height=186 wrap -> app.tags_jogo_set(item)
+
+screen info modal width=340 title=app.info_titulo_atual() pad=0 gap=4
+  expanded
+  text.modal_body app.info_texto_atual()
+  row wrap
+    button.modal_info "Entendi" icon="../assets/check_icon.svg" -> @back
+
+screen injecao_unity modal width=354 title="Opções de Injeção" pad=0 gap=4
+  expanded
+  row gap=6
+    text.modal_heading "Escolha o método de injeção da tradução:"
+    button.info_motor "(i)" -> app.info(5)
+  frame.separador width=330
+  frame.espaco8
+  row gap=6
+    if app.inj_eh(0)
+      button.modal_radio_on "Dinâmica (BepInEx)" -> app.inj_dinamica_set(0)
+    else
+      button.modal_radio "Dinâmica (BepInEx)" -> app.inj_dinamica_set(0)
+    button.info_motor "(i)" -> app.info(5)
+  row gap=6
+    if app.inj_eh(1)
+      button.modal_radio_on "Estática (Nativo)" -> app.inj_dinamica_set(1)
+    else
+      button.modal_radio "Estática (Nativo)" -> app.inj_dinamica_set(1)
+    button.info_motor "(i)" -> app.info(6)
+  frame.espaco8
+  button.modal_primary "INJETAR" icon="../assets/inject_icon.svg" width=112 -> app.confirmar_injecao_unity
+
+screen criar_patch modal width=354 title=app.L("criar_patch") pad=0 gap=4
+  expanded
+  text.modal_heading "Criar patch de tradução"
+  frame.separador width=330
+  frame.espaco8
+  text "Salvar em:"
+  row gap=4
+    input value=app.patch_destino_texto() width=280 -> app.patch_destino_set(item)
+    button.modal_folder " " icon="../assets/folder_icon.svg" hint="Escolher pasta..." -> app.escolher_pasta_patch
+  text "Formato:"
+  row gap=8
+    if app.zip_eh(0)
+      button.modal_radio_on "Arquivo .zip" -> app.patch_zip_set(0)
+    else
+      button.modal_radio "Arquivo .zip" -> app.patch_zip_set(0)
+    if app.zip_eh(1)
+      button.modal_radio_on "Pasta normal" -> app.patch_zip_set(1)
+    else
+      button.modal_radio "Pasta normal" -> app.patch_zip_set(1)
+  if app.nao_renpy()
+    text "Método de injeção:"
+    row gap=8
+      if app.embed_eh(0)
+        button.modal_radio_on "Completo (com injetor)" -> app.patch_embed_set(0)
+      else
+        button.modal_radio "Completo (com injetor)" -> app.patch_embed_set(0)
+      if app.embed_eh(1)
+        button.modal_radio_on "Somente arquivos de tradução" -> app.patch_embed_set(1)
+      else
+        button.modal_radio "Somente arquivos de tradução" -> app.patch_embed_set(1)
+  frame.espaco8
+  button.modal_primary "CRIAR PATCH" icon="../assets/save_icon.svg" width=120 -> app.confirmar_patch
+
+screen escolher modal width=680 title=app.escolha_titulo()
+  expanded
+  list from app.escolha
+    item title=item.nome sub=item.sub -> app.escolher(item)
+    empty "Nada para escolher"
+
+screen changelog modal width=560 title=app.L("central_atualizacoes")
+  expanded
+  text app.upd_versao_texto()
+  text app.changelog_texto()
+  row wrap
+    button "OK" icon="../assets/check_icon.svg" -> app.fechar_changelog
+

@@ -1,0 +1,267 @@
+// TBX Translator (OFS) - leitura do dump do jogo Ren'Py (dump.txt).
+// Porte de src/renpy_parser.rs. Cada linha tem o formato:
+//   arquivo|||tipo|||texto              (antigo, 3 campos)
+//   arquivo|||tipo|||id|||texto         (novo, 4 campos, com id nativo do Ren'Py)
+// As regex do Rust (`^(gui/|#|v\d+\.\d+|http|...)` e `\{.*?\}`) foram escritas a mao.
+//
+// Limites do porte: "espaco" e digito sao tratados so em ASCII; letras acentuadas
+// (bytes >= 128) contam como letras, como o is_alphabetic do Rust na pratica.
+
+attach {textmap}
+
+// um candidato extraido do dump (struct RenpyCandidate do Rust)
+monolith RenpyCandidate {
+    text: obsidian
+    file: obsidian
+    kind: obsidian
+    identifier: obsidian     // "" quando nao ha id (Option::None)
+}
+
+namespace renpy_parser {
+
+    // ---------- helpers de texto ----------
+
+    vein _is_ws(c: stone) -> bool {
+        return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13
+    }
+
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && _is_ws(ofs_str_char_at(s, a))) { a++ }
+        forge b = n
+        while (b > a && _is_ws(ofs_str_char_at(s, b - 1))) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    vein _minusculas(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge out = ""
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (c >= 65 && c <= 90) { out = out + ofs_str_substr("abcdefghijklmnopqrstuvwxyz", c - 65, 1) }
+            else { out = out + ofs_str_substr(s, i, 1) }
+            i++
+        }
+        return out
+    }
+
+    // acha `sub` em `s` a partir de `desde`; -1 se nao achar
+    vein _find(s: obsidian, sub: obsidian, desde: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(sub)
+        forge i = desde
+        while (i + m <= n) {
+            forge j = 0
+            while (j < m && ofs_str_char_at(s, i + j) == ofs_str_char_at(sub, j)) { j++ }
+            if (j == m) { return i }
+            i++
+        }
+        return -1
+    }
+
+    vein _replace_todos(s: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        if (ofs_str_len(de) == 0) { return s }
+        forge out = ""
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(de)
+        forge pos = 0
+        forge k = _find(s, de, 0)
+        while (k >= 0) {
+            out = out + ofs_str_substr(s, pos, k - pos) + para
+            pos = k + m
+            k = _find(s, de, pos)
+        }
+        return out + ofs_str_substr(s, pos, n - pos)
+    }
+
+    // divide por "\n" (como str::lines: tira o \r final de cada linha)
+    vein _linhas(s: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge n = ofs_str_len(s)
+        forge ini = 0
+        forge i = 0
+        while (i < n) {
+            if (ofs_str_char_at(s, i) == 10) {
+                forge fim = i
+                if (fim > ini && ofs_str_char_at(s, fim - 1) == 13) { fim = fim - 1 }
+                ofs_array_push(out, ofs_str_substr(s, ini, fim - ini))
+                ini = i + 1
+            }
+            i++
+        }
+        if (ini < n) {
+            forge fim2 = n
+            if (fim2 > ini && ofs_str_char_at(s, fim2 - 1) == 13) { fim2 = fim2 - 1 }
+            ofs_array_push(out, ofs_str_substr(s, ini, fim2 - ini))
+        }
+        return out
+    }
+
+    // ---------- filtros ----------
+
+    // (?i)^(gui/|#|v\d+\.\d+|http|www\.|\.png|\.jpg|\.ogg|\.mp3|\.wav)
+    vein _e_ruim(t: obsidian) -> bool {
+        forge low = _minusculas(t)
+        if (_comeca(low, "gui/") || _comeca(low, "#") || _comeca(low, "http") || _comeca(low, "www.")) { return true }
+        if (_comeca(low, ".png") || _comeca(low, ".jpg") || _comeca(low, ".ogg") || _comeca(low, ".mp3") || _comeca(low, ".wav")) { return true }
+        // v\d+\.\d+
+        if (ofs_str_len(low) > 0 && ofs_str_char_at(low, 0) == 118) {
+            forge i = 1
+            forge n = ofs_str_len(low)
+            while (i < n && _digito(ofs_str_char_at(low, i))) { i++ }
+            if (i > 1 && i < n && ofs_str_char_at(low, i) == 46) {
+                forge j = i + 1
+                while (j < n && _digito(ofs_str_char_at(low, j))) { j++ }
+                if (j > i + 1) { return true }
+            }
+        }
+        return false
+    }
+
+    vein _comeca(s: obsidian, pref: obsidian) -> bool {
+        if (ofs_str_len(s) < ofs_str_len(pref)) { return false }
+        return ofs_str_eq(ofs_str_substr(s, 0, ofs_str_len(pref)), pref)
+    }
+
+    vein _digito(c: stone) -> bool {
+        return c >= 48 && c <= 57
+    }
+
+    // texto sem os trechos {...} (\{.*?\}, que nao cruza quebra de linha)
+    vein _sem_tags(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge out = ""
+        forge i = 0
+        forge ultimo = 0
+        while (i < n) {
+            if (ofs_str_char_at(s, i) == 123) {
+                forge j = i + 1
+                forge achou = -1
+                while (j < n) {
+                    forge c = ofs_str_char_at(s, j)
+                    if (c == 10) { break }
+                    if (c == 125) { achou = j; break }
+                    j++
+                }
+                if (achou >= 0) {
+                    out = out + ofs_str_substr(s, ultimo, i - ultimo)
+                    i = achou + 1
+                    ultimo = i
+                    continue
+                }
+            }
+            i++
+        }
+        return out + ofs_str_substr(s, ultimo, n - ultimo)
+    }
+
+    // so ASCII: digitos, pontuacao, espaco e '#'
+    vein _so_pontuacao(t: obsidian) -> bool {
+        forge n = ofs_str_len(t)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(t, i)
+            forge ok = _digito(c) || _is_ws(c) || c == 35 || (c >= 33 && c <= 47) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+            if (!ok) { return false }
+            i++
+        }
+        return true
+    }
+
+    vein _tem_letra(t: obsidian) -> bool {
+        forge n = ofs_str_len(t)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(t, i)
+            if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128) { return true }
+            i++
+        }
+        return false
+    }
+
+    vein _tem_digito_ou_sublinhado(t: obsidian) -> bool {
+        forge n = ofs_str_len(t)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(t, i)
+            if (_digito(c) || c == 95) { return true }
+            i++
+        }
+        return false
+    }
+
+    // ---------- parse ----------
+
+    vein parse_dump_content(dump_content: obsidian) -> Array<RenpyCandidate> {
+        forge out: Array<RenpyCandidate> = []
+        // conjunto de chaves ja vistas (dedup), um por dump
+        forge vistos = textmap.new()
+        forge linhas = _linhas(dump_content)
+        forge k = 0
+        while (k < ofs_array_len(linhas)) {
+            _processa_linha(ofs_array_get(linhas, k), out, vistos)
+            k++
+        }
+        return out
+    }
+
+    vein _processa_linha(linha: obsidian, out: Array<RenpyCandidate>, vistos: stone) -> void {
+        // separa em ate 4 campos: arquivo|||tipo|||[id|||]texto
+        forge s1 = _find(linha, "|||", 0)
+        if (s1 < 0) { return }
+        forge s2 = _find(linha, "|||", s1 + 3)
+        if (s2 < 0) { return }
+        forge s3 = _find(linha, "|||", s2 + 3)
+        forge arquivo = ofs_str_substr(linha, 0, s1)
+        forge tipo = ofs_str_substr(linha, s1 + 3, s2 - (s1 + 3))
+        forge ident = ""
+        forge texto_bruto = ""
+        if (s3 >= 0) {
+            ident = ofs_str_substr(linha, s2 + 3, s3 - (s2 + 3))
+            texto_bruto = ofs_str_substr(linha, s3 + 3, ofs_str_len(linha) - (s3 + 3))
+        } else {
+            texto_bruto = ofs_str_substr(linha, s2 + 3, ofs_str_len(linha) - (s2 + 3))
+        }
+
+        // normaliza escapes do Python e o marcador do separador
+        forge texto = _replace_todos(texto_bruto, "{{pipe3}}", "|||")
+        texto = _replace_todos(texto, "\\n", "\n")
+        texto = _replace_todos(texto, "\\\"", "\"")
+        texto = _replace_todos(texto, "\\'", "'")
+        forge aparado = _aparar(texto)
+        forge arq_min = _minusculas(arquivo)
+
+        // ferramentas de desenvolvedor embutidas no jogo
+        if (ofs_str_eq(tipo, "interface") && (ofs_str_contains(arq_min, "action_editor") || ofs_str_contains(arq_min, "actioneditor") || ofs_str_contains(arq_min, "warper") || ofs_str_contains(arq_min, "spline_editor") || ofs_str_contains(arq_min, "developer"))) {
+            return
+        }
+        if (ofs_str_len(aparado) == 0) { return }
+        if (ofs_str_len(aparado) <= 1) { return }
+        if (_so_pontuacao(aparado)) { return }
+        if (_e_ruim(aparado)) { return }
+        // identificadores internos (ex.: chupard1, my_variable): sem espaco, com letra e digito/_
+        if (_find(aparado, " ", 0) < 0) {
+            if (_tem_letra(aparado) && _tem_digito_ou_sublinhado(aparado)) { return }
+        }
+        if (_vazio_sem_tags(aparado)) { return }
+
+        // chave de dedup: id quando existe, senao arquivo|texto (sobre o texto aparado)
+        forge chave = arquivo + "|" + aparado
+        if (ofs_str_len(ident) > 0) { chave = "id:" + ident }
+        if (textmap.has(vistos, chave)) { return }
+        textmap.set(vistos, chave, 1)
+
+        forge c: RenpyCandidate
+        c.text = texto
+        c.file = arquivo
+        c.kind = tipo
+        c.identifier = ident
+        ofs_array_push(out, c)
+    }
+
+    vein _vazio_sem_tags(t: obsidian) -> bool {
+        return ofs_str_len(_aparar(_sem_tags(t))) == 0
+    }
+}

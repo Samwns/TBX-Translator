@@ -1,0 +1,856 @@
+// TBX Translator (OFS) - extrator de textos Ren'Py.
+// Porte de src/renpy_extractor.rs. Injeta o script de dump, roda o jogo
+// invisivel, le o dump.txt, traduz em lotes e grava os .rpy em game/tl/<idioma>/.
+//
+// Diferencas de porte (ver CONTRATO.md, secao MOTORES):
+//   - tx/cancelled viram `motor` (tarefas.*); o erro e `throw` (quem chama
+//     deve envolver extract_texts em tremor/catch e chamar tarefas.erro).
+//   - `config: AppConfig` vira os dois campos que o Rust le dele:
+//     usar_pivo: bool e tags_ignoradas: Array<obsidian>.
+//   - O jogo roda por um wrapper `sh -c` que grava o pid num arquivo (a stdlib
+//     nao expõe pid nem cwd do spawn). O "terminou?" vem de process.wait numa
+//     plume; o kill usa `kill -9 <pid>`.
+//   - Regex RENPY_CONTROL_PATTERN escrita a mao (ver _fim_controle).
+//   - Lista de arquivos/pastas com `ls`, `test`, `rm`, `mkdir` (process).
+//   - Caminho do Windows (cfg(not(unix))) nao foi portado: so o caminho Linux.
+
+attach {process}
+attach {chrono}
+attach {strbuf}
+attach {fs}
+attach {utf8}
+attach {textmap}
+attach {conduit}
+attach {F:tarefas.ofs}
+attach {F:paths.ofs}
+attach {F:api.ofs}
+attach {F:renpy_parser.ofs}
+attach {F:dictionary.ofs}
+
+// um pedaco do texto: fixo (controle Ren'Py) ou traduzivel (indice na lista)
+monolith RenpyParte {
+    fixo: bool
+    valor: obsidian
+    indice: stone
+}
+
+// caminhos de jogo (RenPy paths): base = pasta do projeto, jogo = pasta game/
+monolith RenpyCaminhos {
+    base: obsidian
+    jogo: obsidian
+}
+
+// processo do jogo: id do spawn e arquivo com o pid do shell wrapper
+monolith RenpyProc {
+    id: stone
+    pidfile: obsidian
+    log: obsidian
+}
+
+// uma linha de traducao de um arquivo de saida
+monolith RenpyPar {
+    chave: obsidian
+    original: obsidian
+    traducao: obsidian
+}
+
+// um candidato do dump (copia do que interessa para a extracao)
+monolith RenpyDialogo {
+    texto: obsidian
+    arquivo: obsidian
+    tipo: obsidian
+    identificador: obsidian
+}
+
+namespace renpy_extractor {
+
+    // ---------- textos e identificadores ----------
+
+    // Acentos minusculos -> letra base (o mesmo replace do Rust, depois do lowercase)
+    vein _sem_acento(s: obsidian) -> obsidian {
+        forge t = s
+        t = _replace_todos(t, "á", "a")
+        t = _replace_todos(t, "à", "a")
+        t = _replace_todos(t, "ã", "a")
+        t = _replace_todos(t, "â", "a")
+        t = _replace_todos(t, "é", "e")
+        t = _replace_todos(t, "è", "e")
+        t = _replace_todos(t, "ê", "e")
+        t = _replace_todos(t, "í", "i")
+        t = _replace_todos(t, "ì", "i")
+        t = _replace_todos(t, "î", "i")
+        t = _replace_todos(t, "ó", "o")
+        t = _replace_todos(t, "ò", "o")
+        t = _replace_todos(t, "õ", "o")
+        t = _replace_todos(t, "ô", "o")
+        t = _replace_todos(t, "ú", "u")
+        t = _replace_todos(t, "ù", "u")
+        t = _replace_todos(t, "û", "u")
+        t = _replace_todos(t, "ç", "c")
+        t = _replace_todos(t, "ñ", "n")
+        return t
+    }
+
+    vein _replace_todos(s: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        if (ofs_str_len(de) == 0) { return s }
+        forge out = ""
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(de)
+        forge pos = 0
+        forge k = _find(s, de, 0)
+        while (k >= 0) {
+            out = out + ofs_str_substr(s, pos, k - pos) + para
+            pos = k + m
+            k = _find(s, de, pos)
+        }
+        return out + ofs_str_substr(s, pos, n - pos)
+    }
+
+    vein _find(s: obsidian, sub: obsidian, desde: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(sub)
+        forge i = desde
+        while (i + m <= n) {
+            forge j = 0
+            while (j < m && ofs_str_char_at(s, i + j) == ofs_str_char_at(sub, j)) { j++ }
+            if (j == m) { return i }
+            i++
+        }
+        return -1
+    }
+
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && _espaco(ofs_str_char_at(s, a))) { a++ }
+        forge b = n
+        while (b > a && _espaco(ofs_str_char_at(s, b - 1))) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    vein _espaco(c: stone) -> bool {
+        return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13
+    }
+
+    // identificador de idioma valido para o Ren'Py (language_identifier)
+    vein language_identifier(folder: obsidian) -> obsidian {
+        forge base = _sem_acento(utf8.lower(_aparar(folder)))
+        forge ident = ""
+        forge n = ofs_str_len(base)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(base, i)
+            forge normal = 95
+            if ((c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)) { normal = c }
+            if (normal != 95 || !ofs_str_eq(_fim_char(ident), "_")) {
+                ident = ident + _caractere(normal)
+            }
+            i++
+        }
+        // trim_matches('_')
+        forge a = 0
+        forge m = ofs_str_len(ident)
+        while (a < m && ofs_str_char_at(ident, a) == 95) { a++ }
+        forge b = m
+        while (b > a && ofs_str_char_at(ident, b - 1) == 95) { b-- }
+        ident = ofs_str_substr(ident, a, b - a)
+        if (ofs_str_len(ident) == 0) { ident = "portuguese" }
+        if (_digito(ofs_str_char_at(ident, 0))) { ident = "lang_" + ident }
+        return ident
+    }
+
+    vein _fim_char(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        if (n == 0) { return "" }
+        return ofs_str_substr(s, n - 1, 1)
+    }
+
+    // um byte (ASCII) como texto de 1 caractere
+    vein _caractere(c: stone) -> obsidian {
+        forge b = strbuf.create(4)
+        strbuf.append_char(b, c)
+        forge out = strbuf.to_obsidian(b)
+        strbuf.release(b)
+        return out
+    }
+
+    vein _digito(c: stone) -> bool {
+        return c >= 48 && c <= 57
+    }
+
+    // escapa para dentro de aspas do .rpy (escape_renpy)
+    vein escape_renpy(texto: obsidian) -> obsidian {
+        forge t = _replace_todos(texto, "\\", "\\\\")
+        t = _replace_todos(t, "\r", "")
+        t = _replace_todos(t, "\"", "\\\"")
+        t = _replace_todos(t, "\n", "\\n")
+        return t
+    }
+
+    // ---------- controles Ren'Py (RENPY_CONTROL_PATTERN, escrita a mao) ----------
+    // (\{[^{}\r\n]{0,120}\}|\[[^\[\]\r\n]{0,80}\]|^[A-Za-z_][A-Za-z0-9_]*=[^{}\r\n]{1,80}\})
+    // Devolve o fim (exclusivo) do controle que comeca em i, ou -1.
+
+    vein _fim_controle(s: obsidian, i: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge c = ofs_str_char_at(s, i)
+        if (c == 123) {
+            forge j = i + 1
+            forge cont = 0
+            while (j < n && cont < 120) {
+                forge d = ofs_str_char_at(s, j)
+                if (d == 123 || d == 125 || d == 13 || d == 10) { break }
+                j = utf8.next(s, j)
+                cont++
+            }
+            if (j < n && ofs_str_char_at(s, j) == 125) { return j + 1 }
+            return -1
+        }
+        if (c == 91) {
+            forge j2 = i + 1
+            forge cont2 = 0
+            while (j2 < n && cont2 < 80) {
+                forge e = ofs_str_char_at(s, j2)
+                if (e == 91 || e == 93 || e == 13 || e == 10) { break }
+                j2 = utf8.next(s, j2)
+                cont2++
+            }
+            if (j2 < n && ofs_str_char_at(s, j2) == 93) { return j2 + 1 }
+            return -1
+        }
+        // ^ + identificador + '=' + valor + '}' (so no inicio de linha)
+        if ((i == 0 || ofs_str_char_at(s, i - 1) == 10) && (_letra_ou_sub(c))) {
+            forge k = i + 1
+            while (k < n && (_letra_ou_sub(ofs_str_char_at(s, k)) || _digito(ofs_str_char_at(s, k)))) { k++ }
+            if (k < n && ofs_str_char_at(s, k) == 61) {
+                forge v = k + 1
+                forge cont3 = 0
+                while (v < n && cont3 < 80) {
+                    forge f = ofs_str_char_at(s, v)
+                    if (f == 123 || f == 125 || f == 13 || f == 10) { break }
+                    v = utf8.next(s, v)
+                    cont3++
+                }
+                if (cont3 >= 1 && v < n && ofs_str_char_at(s, v) == 125) { return v + 1 }
+            }
+        }
+        return -1
+    }
+
+    vein _letra_ou_sub(c: stone) -> bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+    }
+
+    // separa o texto em partes fixas (controles) e traduziveis (acumuladas em `traduziveis`)
+    vein split_renpy_text(texto: obsidian, traduziveis: Array<obsidian>) -> Array<RenpyParte> {
+        forge partes: Array<RenpyParte> = []
+        forge n = ofs_str_len(texto)
+        forge cursor = 0
+        forge i = 0
+        while (i < n) {
+            forge fim = _fim_controle(texto, i)
+            if (fim < 0) {
+                i = utf8.next(texto, i)
+                continue
+            }
+            if (i > cursor) {
+                forge visivel = ofs_str_substr(texto, cursor, i - cursor)
+                if (ofs_str_len(visivel) > 0) {
+                    forge p1: RenpyParte
+                    p1.fixo = false
+                    p1.valor = visivel
+                    p1.indice = ofs_array_len(traduziveis)
+                    ofs_array_push(traduziveis, visivel)
+                    ofs_array_push(partes, p1)
+                }
+            }
+            forge p2: RenpyParte
+            p2.fixo = true
+            p2.valor = ofs_str_substr(texto, i, fim - i)
+            p2.indice = 0
+            ofs_array_push(partes, p2)
+            cursor = fim
+            i = fim
+        }
+        if (cursor < n) {
+            forge resto = ofs_str_substr(texto, cursor, n - cursor)
+            forge p3: RenpyParte
+            p3.fixo = false
+            p3.valor = resto
+            p3.indice = ofs_array_len(traduziveis)
+            ofs_array_push(traduziveis, resto)
+            ofs_array_push(partes, p3)
+        }
+        return partes
+    }
+
+    // remonta o texto com as traducoes nos lugares dos traduziveis (rebuild_renpy_text)
+    vein rebuild_renpy_text(partes: Array<RenpyParte>, traducoes: Array<obsidian>) -> obsidian {
+        forge out = ""
+        forge k = 0
+        while (k < ofs_array_len(partes)) {
+            forge p = ofs_array_get(partes, k)
+            if (p.fixo) {
+                out = out + p.valor
+            } else if (p.indice < ofs_array_len(traducoes)) {
+                out = out + ofs_array_get(traducoes, p.indice)
+            }
+            k++
+        }
+        return out
+    }
+
+    // ---------- caminhos ----------
+
+    vein _eh_pasta(p: obsidian) -> bool {
+        return fs.is_dir(p)
+    }
+
+    vein _nome_base(p: obsidian) -> obsidian {
+        forge n = ofs_str_len(p)
+        forge i = n - 1
+        while (i >= 0) {
+            if (ofs_str_char_at(p, i) == 47) { return ofs_str_substr(p, i + 1, n - i - 1) }
+            i--
+        }
+        return p
+    }
+
+    // "Game/Game.sh" -> "Game" (file_stem)
+    vein _radical(p: obsidian) -> obsidian {
+        forge nome = _nome_base(p)
+        forge k = ofs_str_len(nome) - 1
+        while (k > 0) {
+            if (ofs_str_char_at(nome, k) == 46) { return ofs_str_substr(nome, 0, k) }
+            k--
+        }
+        return nome
+    }
+
+    vein _extensao(p: obsidian) -> obsidian {
+        forge nome = _nome_base(p)
+        forge k = ofs_str_len(nome) - 1
+        while (k > 0) {
+            if (ofs_str_char_at(nome, k) == 46) { return _minusculas(ofs_str_substr(nome, k + 1, ofs_str_len(nome) - k - 1)) }
+            k--
+        }
+        return ""
+    }
+
+    vein _minusculas(s: obsidian) -> obsidian {
+        return utf8.lower(s)
+    }
+
+    // (base, jogo) a partir do que o usuario escolheu (resolve_renpy_paths)
+    vein resolve_renpy_paths(path_str: obsidian) -> RenpyCaminhos {
+        forge c: RenpyCaminhos
+        if (!paths.existe(path_str)) {
+            throw "O caminho especificado não existe."
+        }
+        if (paths.eh_arquivo(path_str)) {
+            forge base_dir = paths.pai(path_str)
+            forge game_dir = base_dir + "/game"
+            if (_eh_pasta(game_dir)) {
+                c.base = base_dir
+                c.jogo = game_dir
+                return c
+            }
+            throw "A pasta 'game' do Ren'Py não foi encontrada em '" + base_dir + "'."
+        }
+        if (_nome_base(path_str) == "game") {
+            c.base = paths.pai(path_str)
+            c.jogo = path_str
+            return c
+        }
+        forge direto = path_str + "/game"
+        if (_eh_pasta(direto)) {
+            c.base = path_str
+            c.jogo = direto
+            return c
+        }
+        throw "A pasta 'game' do Ren'Py não foi encontrada em '" + path_str + "'."
+    }
+
+    // ---------- lancamento do jogo (spawn_renpy_hidden, caminho Linux) ----------
+
+    // env do jogo (RENPY_DISABLE_SOUND, RENPY_SKIP_SPLASHSCREEN) como prefixo do comando
+    vein _env_jogo() -> obsidian {
+        return "env RENPY_DISABLE_SOUND=1 RENPY_SKIP_SPLASHSCREEN=1 "
+    }
+
+    vein _torna_executavel(p: obsidian) -> void {
+        if (!fs.executable(p)) { fs.set_executable(p) }
+    }
+
+    // roda `comando` dentro de `base`, com o pid no pidfile e a saida no log.
+    // O `exec` faz o pid do wrapper ser o pid do jogo.
+    vein _lancar(comando: obsidian, base: obsidian, pidfile: obsidian, log: obsidian) -> stone {
+        forge script = "echo $$ > " + paths.aspas(pidfile) + "; cd " + paths.aspas(base) + " && exec " + comando + " < /dev/null > " + paths.aspas(log) + " 2>&1"
+        return process.spawn("sh", ["-c", script])
+    }
+
+    vein spawn_renpy_hidden(executable: obsidian, pidfile: obsidian) -> RenpyProc {
+        forge alvo = executable
+        forge base_dir = alvo
+        if (paths.eh_arquivo(alvo)) {
+            base_dir = paths.pai(alvo)
+        } else if (_nome_base(alvo) == "game") {
+            base_dir = paths.pai(alvo)
+        }
+        forge log = base_dir + "/tbx_renpy.log"
+        forge e_exe = _extensao(alvo) == "exe"
+        forge r: RenpyProc
+        r.pidfile = pidfile
+        r.log = log
+        r.id = -1
+
+        // 1. arquivo nativo (.sh ou binario ELF), que nao seja .exe
+        if (paths.eh_arquivo(alvo) && !e_exe) {
+            _torna_executavel(alvo)
+            forge cmd = aspas_cmd(alvo)
+            if (_extensao(alvo) == "sh") { cmd = "sh " + paths.aspas(alvo) }
+            r.id = _lancar(_env_jogo() + "" + cmd, base_dir, pidfile, log)
+            return r
+        }
+
+        // 2. launcher .sh com o mesmo nome (stem) da pasta/executavel escolhido
+        forge sh_irmao = base_dir + "/" + _radical(alvo) + ".sh"
+        if (paths.eh_arquivo(sh_irmao)) {
+            _torna_executavel(sh_irmao)
+            r.id = _lancar(_env_jogo() + "sh " + paths.aspas(sh_irmao), base_dir, pidfile, log)
+            return r
+        }
+
+        // 3. qualquer .sh na pasta do jogo
+        forge nomes = paths.listar(base_dir)
+        forge k = 0
+        while (k < ofs_array_len(nomes)) {
+            forge p = base_dir + "/" + ofs_array_get(nomes, k)
+            if (paths.eh_arquivo(p) && _extensao(p) == "sh") {
+                _torna_executavel(p)
+                r.id = _lancar(_env_jogo() + "sh " + paths.aspas(p), base_dir, pidfile, log)
+                return r
+            }
+            k++
+        }
+
+        // 4. binarios sem extensao em lib/py3-linux-*, lib/linux-*
+        forge subs: Array<obsidian> = ["lib/py3-linux-x86_64", "lib/linux-x86_64", "lib/py2-linux-x86_64", "lib/linux-i686", "lib/py3-linux-aarch64", "lib/linux-aarch64"]
+        k = 0
+        while (k < ofs_array_len(subs)) {
+            forge dir = base_dir + "/" + ofs_array_get(subs, k)
+            if (_eh_pasta(dir)) {
+                forge nomes2 = paths.listar(dir)
+                forge j = 0
+                while (j < ofs_array_len(nomes2)) {
+                    forge nome2 = ofs_array_get(nomes2, j)
+                    forge p2 = dir + "/" + nome2
+                    if (paths.eh_arquivo(p2) && _sem_ponto(nome2)) {
+                        _torna_executavel(p2)
+                        r.id = _lancar(_env_jogo() + paths.aspas(p2) + " " + paths.aspas(base_dir), base_dir, pidfile, log)
+                        return r
+                    }
+                    j++
+                }
+            }
+            k++
+        }
+
+        // 5. .exe (ou arquivo qualquer) com wine, se houver
+        if (e_exe || paths.eh_arquivo(alvo)) {
+            if (process.run("wine", ["--version"]).exit_code == 0) {
+                r.id = _lancar("env WINEDEBUG=-all RENPY_DISABLE_SOUND=1 RENPY_SKIP_SPLASHSCREEN=1 wine " + paths.aspas(alvo), base_dir, pidfile, log)
+                return r
+            }
+            throw "O arquivo '" + alvo + "' é um executável Windows (.exe). No Linux Debian, instale o Wine (sudo apt install wine) ou selecione o script .sh nativo do jogo."
+        }
+
+        throw "Nenhum executável ou script inicializador (.sh) do Ren'Py foi encontrado em '" + base_dir + "'."
+    }
+
+    vein aspas_cmd(p: obsidian) -> obsidian {
+        return paths.aspas(p)
+    }
+
+    // nome sem ponto (o `extension().is_none()` do Rust)
+    vein _sem_ponto(nome: obsidian) -> bool {
+        return _find(nome, ".", 0) < 0
+    }
+
+    vein _eh_pasta_jogo(p: obsidian) -> bool {
+        return _eh_pasta(p)
+    }
+
+    // mata o jogo pelo pid gravado pelo wrapper (equivale ao proc.kill())
+    vein _matar(pidfile: obsidian) -> void {
+        forge pid = _aparar(fs.read(pidfile))
+        if (ofs_str_len(pid) > 0) {
+            process.run("kill", ["-9", pid])
+        }
+    }
+
+    // ---------- traducao em lotes e escrita dos arquivos ----------
+
+    // texto mais longo (> 15 bytes); empate fica com o ultimo, como max_by_key
+    vein _amostra(textos: Array<obsidian>) -> obsidian {
+        forge melhor = ""
+        forge k = 0
+        while (k < ofs_array_len(textos)) {
+            forge t = ofs_array_get(textos, k)
+            if (ofs_str_len(t) > 15 && ofs_str_len(t) >= ofs_str_len(melhor)) { melhor = t }
+            k++
+        }
+        return melhor
+    }
+
+    vein _sem_nl(s: obsidian) -> obsidian {
+        return _replace_todos(s, "\n", " ")
+    }
+
+    // rpyc -> rpy (so no nome do destino)
+    vein _destino(arquivo: obsidian) -> obsidian {
+        forge n = ofs_str_len(arquivo)
+        if (n >= 5 && ofs_str_eq(ofs_str_substr(arquivo, n - 5, 5), ".rpyc")) {
+            return ofs_str_substr(arquivo, 0, n - 5) + ".rpy"
+        }
+        return arquivo
+    }
+
+    vein _indice_de(alvos: Array<obsidian>, alvo: obsidian) -> stone {
+        forge k = 0
+        while (k < ofs_array_len(alvos)) {
+            if (ofs_str_eq(ofs_array_get(alvos, k), alvo)) { return k }
+            k++
+        }
+        return -1
+    }
+
+    vein _acrescenta(alvos: Array<obsidian>, linhas: Array<Array<RenpyPar>>, alvo: obsidian, linha: RenpyPar) -> void {
+        forge k = _indice_de(alvos, alvo)
+        if (k < 0) {
+            ofs_array_push(alvos, alvo)
+            forge nova: Array<RenpyPar> = []
+            ofs_array_push(linhas, nova)
+            k = ofs_array_len(alvos) - 1
+        }
+        forge lista = ofs_array_get(linhas, k)
+        ofs_array_push(lista, linha)
+    }
+
+    // ---------- entrada principal ----------
+
+    vein extract_texts(executable: obsidian, translation_folder: obsidian, source_lang: obsidian, target_lang: obsidian, keep_structure: bool, translate_character_names: bool, threads: stone, _api_engine: obsidian, overwrite: bool, usar_pivo: bool, tags_ignoradas: Array<obsidian>, motor: stone) -> void {
+        api.preparar()
+        forge caminhos = resolve_renpy_paths(executable)
+        forge game_dir = caminhos.jogo
+
+        forge language_id = language_identifier(translation_folder)
+        forge tl_dir = game_dir + "/tl/" + language_id
+        forge temp_dir = game_dir + "/tl/tbx_temp"
+
+        // limpeza: o Ren'Py aborta se um .rpy antigo define a mesma string
+        if (paths.existe(tl_dir)) {
+            paths.remover_pasta(tl_dir)
+            tarefas.log(motor, "[Ren'Py] Limpei a pasta inteira game/tl/" + language_id + "/ antes de reescrever.")
+        }
+        if (overwrite) { paths.remover_pasta(tl_dir) }
+        paths.remover_pasta(temp_dir)
+        if (!paths.criar_pasta(tl_dir)) { throw "não foi possível criar a pasta " + tl_dir }
+        if (!paths.criar_pasta(temp_dir)) { throw "não foi possível criar a pasta " + temp_dir }
+        forge antigos: Array<obsidian> = ["tbx_boot.rpy", "tbx_boot.rpyc", "tbx_dumper.rpy", "tbx_dumper.rpyc", "tpg_boot.rpy", "tpg_boot.rpyc", "tpg_dumper.rpy", "tpg_dumper.rpyc"]
+        forge k = 0
+        while (k < ofs_array_len(antigos)) {
+            paths.remover_arquivo(game_dir + "/" + ofs_array_get(antigos, k))
+            k++
+        }
+        forge nomes_tl = paths.listar(game_dir + "/tl")
+        k = 0
+        while (k < ofs_array_len(nomes_tl)) {
+            forge nome_tl = ofs_array_get(nomes_tl, k)
+            forge baixo = utf8.lower(nome_tl)
+            if (ofs_str_eq(baixo, "tpg_temp") || _comeca(baixo, "tpg_temp_")) {
+                paths.remover_pasta(game_dir + "/tl/" + nome_tl)
+            }
+            k++
+        }
+        if (!ofs_str_eq(language_id, _aparar(translation_folder))) {
+            tarefas.log(motor, "[Ren'Py] Nome do idioma normalizado para '" + language_id + "' (identificador compatível com Ren'Py).")
+        }
+
+        tarefas.log(motor, "[Motor Dump] Preparando injeção via Python...")
+        forge injecao = game_dir + "/tbx_dumper.rpy"
+        if (!fs.write(injecao, DUMP_SCRIPT)) { throw "não foi possível gravar o script de injeção" }
+        tarefas.log(motor, "[Motor Dump] Script de injeção escrito. Iniciando jogo invisível...")
+
+        forge pidfile = temp_dir + "/pid.txt"
+        forge proc = spawn_renpy_hidden(executable, pidfile)
+        if (proc.id < 0) { throw "Falha ao iniciar o jogo: não foi possível criar o processo" }
+
+        // quem espera o fim do jogo (process.wait bloqueia; roda numa plume)
+        forge saiu: Array<stone> = [0]
+        forge id_jogo = proc.id
+        forge esperador = plume(geode () -> void {
+            process.wait(id_jogo)
+            ofs_array_set(saiu, 0, 1)
+        })
+
+        forge espera_depois = 0
+        forge dump_file = temp_dir + "/dump.txt"
+        forge extracao_cancelada = false
+        while (true) {
+            if (tarefas.cancelado(motor)) {
+                _matar(pidfile)
+                paths.remover_arquivo(injecao)
+                tarefas.log(motor, "[Aviso] Extração cancelada pelo usuário.")
+                extracao_cancelada = true
+                break
+            }
+            // fs.exists nao cria processo: process.run/spawn nao e seguro com a plume de espera
+            if (fs.exists(dump_file)) {
+                chrono.sleep_ms(1000)
+                _matar(pidfile)
+                break
+            }
+            if (ofs_array_get(saiu, 0) == 1) {
+                espera_depois++
+                if (espera_depois > 30) {
+                    throw "Falha: O jogo fechou sem gerar o arquivo dump.txt. (Talvez o jogo tenha crashado. Verifique tbx_renpy.log)"
+                }
+            }
+            chrono.sleep_ms(500)
+        }
+        esperador.join()
+
+        if (extracao_cancelada) {
+            paths.remover_pasta(temp_dir)
+            tarefas.cancelou(motor)
+            return
+        }
+
+        if (!fs.exists(dump_file)) { throw "dump.txt não foi gerado" }
+        forge dump_content = fs.read(dump_file)
+        forge candidatos = renpy_parser.parse_dump_content(dump_content)
+        tarefas.log(motor, "[Diagnóstico] Dump Engine: " + ofs_stone_to_obsidian(ofs_array_len(renpy_parser._linhas(dump_content))) + " linhas brutas, " + ofs_stone_to_obsidian(ofs_array_len(candidatos)) + " candidatos limpos e parseados.")
+
+        // filtro final e dedup (id nativo quando existir)
+        forge vistos = textmap.new()
+        forge dialogos: Array<RenpyDialogo> = []
+        k = 0
+        while (k < ofs_array_len(candidatos)) {
+            forge cand = ofs_array_get(candidatos, k)
+            k++
+            if (ofs_str_eq(cand.kind, "nome") && !translate_character_names) { continue }
+            forge chave = cand.file + "|" + cand.text
+            if (ofs_str_len(cand.identifier) > 0) { chave = "id:" + cand.identifier }
+            if (textmap.has(vistos, chave)) { continue }
+            textmap.set(vistos, chave, 1)
+            forge d: RenpyDialogo
+            d.texto = cand.text
+            d.arquivo = cand.file
+            d.tipo = cand.kind
+            d.identificador = cand.identifier
+            ofs_array_push(dialogos, d)
+        }
+        forge total = ofs_array_len(dialogos)
+        tarefas.log(motor, "[Extração] " + ofs_stone_to_obsidian(total) + " textos únicos para traduzir.")
+
+        forge processados = 0
+        forge src_code = api.get_lang_code(source_lang)
+        forge tgt_code = api.get_lang_code(target_lang)
+        forge detectado_mudou = false
+        forge tentativas_det = 0
+
+        // dicionario padrao primeiro; o resto vai para a API
+        forge resolvido: Array<obsidian> = []
+        forge tem: Array<stone> = []
+        forge a_traduzir: Array<stone> = []
+        k = 0
+        while (k < total) {
+            ofs_array_push(resolvido, "")
+            ofs_array_push(tem, 0)
+            forge std = dictionary.lookup(ofs_array_get(dialogos, k).texto, tgt_code)
+            if (ofs_str_len(std) > 0) {
+                ofs_array_set(resolvido, k, std)
+                ofs_array_set(tem, k, 1)
+            } else {
+                ofs_array_push(a_traduzir, k)
+            }
+            k++
+        }
+        forge acertos_dic = total - ofs_array_len(a_traduzir)
+        if (acertos_dic > 0) {
+            tarefas.log(motor, "[Dicionário Padrão] " + ofs_stone_to_obsidian(acertos_dic) + " termos de interface/menu pré-traduzidos instantaneamente.")
+        }
+
+        forge foi_cancelado = false
+        forge inicio = 0
+        while (inicio < ofs_array_len(a_traduzir)) {
+            if (tarefas.cancelado(motor)) {
+                foi_cancelado = true
+                tarefas.log(motor, "[Aviso] Cancelamento solicitado pelo usuário...")
+                break
+            }
+            forge fim = inicio + 64
+            if (fim > ofs_array_len(a_traduzir)) { fim = ofs_array_len(a_traduzir) }
+
+            forge textos: Array<obsidian> = []
+            forge preparados: Array<Array<RenpyParte>> = []
+            forge c = inicio
+            while (c < fim) {
+                forge dial = ofs_array_get(dialogos, ofs_array_get(a_traduzir, c))
+                ofs_array_push(preparados, split_renpy_text(dial.texto, textos))
+                c++
+            }
+
+            // detecta o idioma de origem uma vez (ate 15 tentativas), pela amostra mais longa
+            if (!detectado_mudou && !ofs_str_eq(src_code, "auto") && tentativas_det < 15) {
+                forge amostra = _amostra(textos)
+                if (ofs_str_len(amostra) > 0) {
+                    tentativas_det++
+                    forge detectado = api.detect_language(amostra)
+                    if (ofs_str_len(detectado) > 0) {
+                        tarefas.log(motor, "[DEBUG] Detectando idioma de '" + amostra + "'... Resultado: " + detectado)
+                        if (!ofs_str_eq(detectado, src_code) && !ofs_str_eq(detectado, "auto")) {
+                            src_code = api.get_lang_code(api.get_lang_name(detectado))
+                            tarefas.idioma_diferente(motor, detectado)
+                            detectado_mudou = true
+                        }
+                    }
+                }
+            }
+
+            // traducao do lote; erro aqui vira "sem traducao" (como unwrap_or_else do Rust)
+            forge traduzidos: Array<obsidian> = []
+            tremor {
+                traduzidos = api.translate_batch_concurrent(textos, src_code, tgt_code, threads, usar_pivo, tags_ignoradas)
+            } catch (e: obsidian) {
+                traduzidos = []
+            }
+
+            c = inicio
+            while (c < fim) {
+                forge orig_idx = ofs_array_get(a_traduzir, c)
+                forge original = ofs_array_get(dialogos, orig_idx).texto
+                forge bruto = original
+                if (ofs_array_len(traduzidos) == ofs_array_len(textos)) {
+                    bruto = rebuild_renpy_text(ofs_array_get(preparados, c - inicio), traduzidos)
+                }
+                forge aparado = _aparar(bruto)
+                forge trad = original
+                if (ofs_str_len(aparado) > 0) { trad = aparado }
+                tarefas.log(motor, "  [OK] " + _sem_nl(original) + " -> " + _sem_nl(trad))
+                ofs_array_set(resolvido, orig_idx, trad)
+                ofs_array_set(tem, orig_idx, 1)
+                c++
+            }
+
+            processados = processados + (fim - inicio)
+            tarefas.progresso(motor, processados, total)
+            inicio = fim
+        }
+
+        // monta os arquivos de saida: com id (translate <lang> <id>:) e old/new (strings)
+        forge alvos_id: Array<obsidian> = []
+        forge linhas_id: Array<Array<RenpyPar>> = []
+        forge alvos_leg: Array<obsidian> = []
+        forge linhas_leg: Array<Array<RenpyPar>> = []
+        forge vistos_leg = textmap.new()
+        k = 0
+        while (k < total) {
+            forge dd = ofs_array_get(dialogos, k)
+            forge trad_k = dd.texto
+            if (ofs_array_get(tem, k) == 1) { trad_k = ofs_array_get(resolvido, k) }
+            forge alvo = "script.rpy"
+            if (keep_structure) { alvo = _destino(dd.arquivo) }
+            forge linha: RenpyPar
+            linha.chave = ""
+            linha.original = dd.texto
+            linha.traducao = trad_k
+            if (ofs_str_len(dd.identificador) > 0) {
+                linha.chave = dd.identificador
+                _acrescenta(alvos_id, linhas_id, alvo, linha)
+            } else if (!textmap.has(vistos_leg, dd.texto)) {
+                textmap.set(vistos_leg, dd.texto, 1)
+                _acrescenta(alvos_leg, linhas_leg, alvo, linha)
+            }
+            k++
+        }
+
+        forge todos: Array<obsidian> = []
+        k = 0
+        while (k < ofs_array_len(alvos_id)) {
+            ofs_array_push(todos, ofs_array_get(alvos_id, k))
+            k++
+        }
+        k = 0
+        while (k < ofs_array_len(alvos_leg)) {
+            forge nome_leg = ofs_array_get(alvos_leg, k)
+            if (_indice_de(todos, nome_leg) < 0) { ofs_array_push(todos, nome_leg) }
+            k++
+        }
+
+        k = 0
+        while (k < ofs_array_len(todos)) {
+            forge alvo_f = ofs_array_get(todos, k)
+            forge caminho_saida = tl_dir + "/" + alvo_f
+            paths.criar_pasta(paths.pai(caminho_saida))
+            forge conteudo = ""
+            forge ki = _indice_de(alvos_id, alvo_f)
+            if (ki >= 0) {
+                forge lista_id = ofs_array_get(linhas_id, ki)
+                forge j = 0
+                while (j < ofs_array_len(lista_id)) {
+                    forge r = ofs_array_get(lista_id, j)
+                    conteudo = conteudo + "translate " + language_id + " " + r.chave + ":\n"
+                    conteudo = conteudo + "    \"" + escape_renpy(r.traducao) + "\"\n\n"
+                    j++
+                }
+            }
+            forge kl = _indice_de(alvos_leg, alvo_f)
+            if (kl >= 0) {
+                conteudo = conteudo + "translate " + language_id + " strings:\n\n"
+                forge lista_leg = ofs_array_get(linhas_leg, kl)
+                forge m = 0
+                while (m < ofs_array_len(lista_leg)) {
+                    forge r2 = ofs_array_get(lista_leg, m)
+                    conteudo = conteudo + "    old \"" + escape_renpy(r2.original) + "\"\n"
+                    conteudo = conteudo + "    new \"" + escape_renpy(r2.traducao) + "\"\n\n"
+                    m++
+                }
+            }
+            fs.write(caminho_saida, conteudo)
+            tarefas.log(motor, "   -> " + alvo_f + " criado.")
+            k++
+        }
+
+        // arquivo de boot e mod de idiomas (texto fixo do Rust)
+        tarefas.log(motor, "[Ren'Py] Instalando Mod Universal de Idiomas (Força Bruta)...")
+        forge boot = _replace_todos(BOOT_TPL, "{0}", escape_renpy(language_id))
+        fs.write(game_dir + "/tbx_boot.rpy", boot)
+        fs.write(game_dir + "/99_tbx_language_manager.rpy", MOD_TPL)
+
+        paths.remover_arquivo(game_dir + "/tbx_dumper.rpy")
+        paths.remover_arquivo(game_dir + "/tbx_dumper.rpyc")
+        paths.remover_pasta(temp_dir)
+
+        if (foi_cancelado) {
+            tarefas.log(motor, "[Aviso] A tradução foi cancelada. Os arquivos traduzidos até o momento foram salvos.")
+            tarefas.cancelou(motor)
+        } else {
+            tarefas.log(motor, "[Concluído] Tradução Ren'Py finalizada com sucesso!")
+            tarefas.fim(motor, "Tradução concluída.")
+        }
+    }
+
+    vein _comeca(s: obsidian, pref: obsidian) -> bool {
+        if (ofs_str_len(s) < ofs_str_len(pref)) { return false }
+        return ofs_str_eq(ofs_str_substr(s, 0, ofs_str_len(pref)), pref)
+    }
+}
+
+// Script de injecao (desired_python.py, embutido como no include_str! do Rust).
+const DUMP_SCRIPT: obsidian = "init python:\n    def tbx_dump():\n        try:\n            import os\n            import io\n            try:\n                string_types = (basestring,)\n                text_type = unicode\n            except NameError:\n                string_types = (str,)\n                text_type = str\n\n            def as_text(value):\n                if isinstance(value, text_type):\n                    return value\n                try:\n                    return value.decode('utf-8', 'replace')\n                except Exception:\n                    try:\n                        return text_type(value)\n                    except Exception:\n                        return text_type(repr(value))\n\n            # Sanitizacao: o delimitador \"|||\" pode aparecer no texto, e\n            # alguns dumps antigos usavam \\n literal. O formato aceito pelo parser Rust e:\n            #   arquivo|||tipo|||valor   (com ID opcional:  arquivo|||tipo|||id|||valor)\n            def sanitize_field(value):\n                v = as_text(value).replace('\\n', '\\\\n').replace('\\r', '')\n                # nunca deixar o separador vazar para o parser\n                v = v.replace('|||', '{{pipe3}}')\n                return v\n\n            path = os.path.join(config.basedir, 'game', 'tl', 'tbx_temp', 'dump.txt')\n            try:\n                os.makedirs(os.path.dirname(path))\n            except Exception:\n                pass\n            with io.open(path, 'w', encoding='utf-8') as f:\n                def write_entry(filename, kind, value, ident=None):\n                    base = sanitize_field(filename) + '|||' + sanitize_field(kind) + '|||'\n                    if ident:\n                        base += sanitize_field(ident) + '|||'\n                    f.write(base + sanitize_field(value) + '\\n')\n\n                def is_translatable(value):\n                    if not isinstance(value, string_types):\n                        return False\n                    clean = value.strip()\n                    if len(clean) < 2 or len(clean) > 800:\n                        return False\n                    if clean.startswith('#') or clean.startswith('gui/') or clean.startswith('http'):\n                        return False\n                    return True\n\n                def extract_strings_from_obj(obj, seen=None, depth=0):\n                    if seen is None: seen = set()\n                    if id(obj) in seen: return set()\n                    seen.add(id(obj))\n                    texts = set()\n                    if depth > 5: return texts\n                    if isinstance(obj, string_types):\n                        if is_translatable(obj):\n                            texts.add(obj.strip())\n                        return texts\n                    if isinstance(obj, (list, tuple, set)):\n                        for item in obj:\n                            texts.update(extract_strings_from_obj(item, seen, depth+1))\n                    elif isinstance(obj, dict):\n                        for k, v in obj.items():\n                            if isinstance(k, string_types) and is_translatable(k): texts.add(k.strip())\n                            texts.update(extract_strings_from_obj(v, seen, depth+1))\n                    else:\n                        if hasattr(obj, '__dict__'):\n                            for k, v in obj.__dict__.items():\n                                if k not in ('filename', 'name', 'loc', 'code', 'source', 'location', 'linenumber', 'parameters', 'arguments', 'properties', 'expr'):\n                                    texts.update(extract_strings_from_obj(v, seen, depth+1))\n                        if hasattr(obj, '__slots__'):\n                            for slot in obj.__slots__:\n                                try:\n                                    v = getattr(obj, slot)\n                                    texts.update(extract_strings_from_obj(v, seen, depth+1))\n                                except:\n                                    pass\n                    return texts\n\n                # === PASSO 1: AST (funciona mesmo com scripts dentro de .rpa) ===\n                # O RenPy carrega a AST de todos os scripts (incluindo rpa) em\n                # renpy.game.script.all_stmts. Nos de Say possuem `identifier`\n                # estavel, que usamos como ID primario de traducao (sistema nativo\n                # \"translate <lang> <id>:\"), mesclado com old/new como fallback.\n                for s in renpy.game.script.all_stmts:\n                    try:\n                        filename = s.filename.replace('\\\\', '/')\n                        if 'renpy/common/' in filename: continue\n                        if filename.startswith('renpy/'): continue\n                        if filename.endswith('/tbx_dumper.rpy') or filename.endswith('/tbx_boot.rpy'): continue\n\n                        # Pular traducoes existentes/internas (qualquer coisa em tl/)\n                        # e qualquer arquivo do engine independente do caminho completo.\n                        base_name_chk = filename.rsplit('/', 1)[-1]\n                        if base_name_chk in ('common.rpym', 'common.rpy'): continue\n                        if '/tl/' in filename: continue\n\n                        if 'game/tl/' in filename:\n                            rel_tl = filename.split('game/tl/', 1)[1]\n                            rel_parts = rel_tl.split('/')\n                            base_file = '/'.join(rel_parts[1:]) if len(rel_parts) > 1 else os.path.basename(filename)\n                        else:\n                            # garante caminho relativo mesmo em RPA\n                            base_file = filename.split('/')[-1] if '/game/' not in filename \\\n                                else filename.split('/game/', 1)[1]\n                        if not base_file: continue\n\n                        ident = getattr(s, 'identifier', None)\n\n                        if isinstance(s, renpy.ast.Say):\n                            text = s.what if s.what else ''\n                            if text.strip():\n                                write_entry(base_file, 'dialogo', text, ident)\n                        elif isinstance(s, renpy.ast.Menu):\n                            for item in s.items:\n                                if item[0] and item[0].strip():\n                                    try:\n                                        val = renpy.python.py_eval(item[0])\n                                        if not isinstance(val, string_types): val = as_text(val)\n                                    except:\n                                        val = item[0]\n                                        if val.startswith('\"') and val.endswith('\"'): val = val[1:-1]\n                                        elif val.startswith(\"'\") and val.endswith(\"'\"): val = val[1:-1]\n                                    write_entry(base_file, 'menu', val)\n                        elif isinstance(s, renpy.ast.Screen):\n                            texts = extract_strings_from_obj(s.screen)\n                            for txt in texts:\n                                if txt.strip():\n                                    clean = txt\n                                    if clean.startswith('\"') and clean.endswith('\"'): clean = clean[1:-1]\n                                    elif clean.startswith(\"'\") and clean.endswith(\"'\"): clean = clean[1:-1]\n                                    write_entry(base_file, 'interface', clean)\n                        elif isinstance(s, (renpy.ast.Show, renpy.ast.Scene)):\n                            if hasattr(s, 'imspec') and s.imspec and s.imspec[0]:\n                                for part in s.imspec[0]:\n                                    if part != 'text' and isinstance(part, string_types) and part.strip():\n                                        write_entry(base_file, 'interface', part)\n                        else:\n                            # UserStatement (ex.: \"voice\", \"queue\", definicoes custom)\n                            # e translate blocks que carregam old/what/text/prompt\n                            for attr in ('old', 'what', 'text', 'prompt'):\n                                val = getattr(s, attr, None)\n                                if isinstance(val, string_types) and val.strip():\n                                    write_entry(base_file, 'interface', val, ident)\n                    except:\n                        pass\n\n                # === PASSO 2: UI padrao do engine ===\n                standard_ui = [\n                    'Start', 'Start Game', 'Load', 'Load Game', 'Save', 'Save Game',\n                    'Preferences', 'Options', 'Settings', 'Prefs', 'History', 'Log',\n                    'Skip', 'Auto', 'Q.Save', 'Q.Load', 'Quick Save', 'Quick Load',\n                    'Return', 'Back', 'Main Menu', 'Help', 'About', 'Quit', 'Exit',\n                    'Menu', 'Continue', 'Replay', 'Display', 'Window', 'Fullscreen',\n                    'Rollback Side', 'Disable', 'Left', 'Right', 'Unseen Text',\n                    'After Choices', 'Transitions', 'All', 'None', 'Text Speed',\n                    'Auto-Forward Time', 'Music Volume', 'Sound Volume', 'Voice Volume',\n                    'Mute All', 'Language', 'Accessibility', 'Are you sure you want to quit?',\n                    'Are you sure you want to return to the main menu?',\n                    'Are you sure you want to overwrite your save?',\n                    'Loading will lose unsaved progress. Are you sure you want to do this?',\n                    'Are you sure you want to delete this save?',\n                    'Yes', 'No', 'OK', 'Cancel', 'Empty Slot', 'Empty Slot.',\n                    'Stop Skipping', 'Keep Skipping', 'Keyboard Shortcuts', 'Mouse', 'Gamepad',\n                    'Previous', 'Next', 'Page {}', 'Automatic saves', 'Quick saves',\n                    'Advance dialogue and activate the interface.', 'Rolls back to earlier dialogue.',\n                    'Bypasses dialogue while held.', 'Toggles dialogue skipping.',\n                    'Takes a screenshot.', 'Hides the interface.', 'Opens the accessibility menu.',\n                    'Confirm', 'Hide', 'Title Screen', 'Please wait...', 'Click to continue.',\n                    'Audio', 'Graphics', 'Text', 'Video Volume', 'Play', 'Stop', 'Mute', 'Volume',\n                    'Up', 'Down', 'Joypad', 'Joystick', 'Save/Load', 'Return to main menu', 'Quit Game',\n                    'Auto-Forward', 'Dialogue', 'Master Volume'\n                ]\n                for s in standard_ui:\n                    write_entry('screens.rpy', 'interface', s)\n\n                # === PASSO 3: varredura .rpy usando o loader nativo do RenPy ===\n                # Funciona tambem para scripts embalados em .rpa: renpy.list_files()\n                # lista arquivos virtuais e renpy.loader.load() le o conteudo.\n                import re\n                seen_files = set()\n                try:\n                    candidates = [fn for fn in renpy.list_files() if fn.endswith('.rpy')]\n                except Exception:\n                    candidates = []\n\n                for vpath in candidates:\n                    norm = vpath.replace('\\\\', '/')\n                    if '/tl/' in norm or norm.endswith('/tbx_dumper.rpy') or norm.endswith('/tbx_boot.rpy'):\n                        continue\n                    # Arquivos do engine (screens/UI padrao do RenPy), nao do jogo\n                    bn = norm.rsplit('/', 1)[-1]\n                    if bn in ('common.rpym', 'common.rpy') or norm.startswith('renpy/common/'):\n                        continue\n                    if norm in seen_files:\n                        continue\n                    seen_files.add(norm)\n                    base_file = norm.split('/')[-1] if '/game/' not in norm \\\n                        else norm.split('/game/', 1)[1]\n                    try:\n                        content = renpy.loader.load(vpath).read().decode('utf-8', 'replace')\n                    except Exception:\n                        continue\n\n                    try:\n                        import base64\n                        pat = base64.b64decode(b'X1woXHMqKFtcJ1x4MjJdKSguKj8pXDFccypcKQ==').decode('utf-8')\n                        for quote, match in re.findall(pat, content):\n                            if match.strip(): write_entry(base_file, 'interface', match)\n                        for m in re.finditer(r'(?i)\\b__\\(\\s*([\\'\"])(.*?)\\1', content):\n                            if m.group(2).strip(): write_entry(base_file, 'interface', m.group(2))\n                        for m in re.finditer(r'(?i)\\btext\\s+([\\'\"])(.*?)\\1', content):\n                            if m.group(2).strip(): write_entry(base_file, 'interface', m.group(2))\n                        for m in re.finditer(r'(?i)\\btextbutton\\s+([\\'\"])(.*?)\\1', content):\n                            if m.group(2).strip(): write_entry(base_file, 'interface', m.group(2))\n                        for m in re.finditer(r'(?i)\\blabel\\s+([\\'\"])(.*?)\\1', content):\n                            if m.group(2).strip(): write_entry(base_file, 'interface', m.group(2))\n                        for m in re.finditer(r'(?i)\\btooltip\\s+([\\'\"])(.*?)\\1', content):\n                            if m.group(2).strip(): write_entry(base_file, 'interface', m.group(2))\n                        for m in re.finditer(r'(?i)\\bname\\s*(?:=|:)\\s*([\\'\"])(.*?)\\1', content):\n                            if m.group(2).strip(): write_entry(base_file, 'interface', m.group(2))\n                        for m in re.finditer(r'(?i)\\bdescription\\s*(?:=|:)\\s*([\\'\"])(.*?)\\1', content):\n                            if m.group(2).strip(): write_entry(base_file, 'interface', m.group(2))\n                    except Exception:\n                        pass\n\n                # Nao varrer renpy.display.screen.screens aqui: o registro\n                # tambem contem ferramentas de desenvolvedor do RenPy\n                # (warper/spline/action editors), que nao fazem parte do jogo.\n        except Exception as e:\n            import traceback\n            try:\n                with io.open(os.path.join(config.basedir, 'game', 'error.log'), 'w', encoding='utf-8') as err:\n                    err.write(as_text(traceback.format_exc()))\n            except Exception:\n                pass\n        finally:\n            import sys\n            sys.exit(0)\n    config.start_callbacks.append(tbx_dump)\n"
+// Arquivo de boot: {0} vira o id do idioma (format! do Rust).
+const BOOT_TPL: obsidian = "init 999 python:\n    try:\n        if getattr(persistent, \"tbx_language_set\", None) != \"{0}\":\n            _preferences.language = \"{0}\"\n            persistent.tbx_language_set = \"{0}\"\n    except:\n        pass\n\n    try:\n        tbx_previous_say_filter = config.say_menu_text_filter\n        def tbx_translate_filter(txt):\n            if txt:\n                try:\n                    if tbx_previous_say_filter:\n                        txt = tbx_previous_say_filter(txt)\n                    return __(txt)\n                except:\n                    pass\n            return txt\n        config.say_menu_text_filter = tbx_translate_filter\n    except:\n        pass\n\n    try:\n        if not hasattr(renpy, \"tbx_original_input\"):\n            renpy.tbx_original_input = renpy.input\n        def tbx_input(prompt, *args, **kwargs):\n            return renpy.tbx_original_input(__(prompt), *args, **kwargs)\n        renpy.input = tbx_input\n    except:\n        pass\n"
+// Mod universal de idiomas (texto fixo).
+const MOD_TPL: obsidian = "# ==========================================\n# MOD UNIVERSAL DE IDIOMAS (FORÇA BRUTA)\n# ==========================================\n\ninit 999 python:\n    # 1. Pega os idiomas escondidos no jogo\n    def obter_idiomas():\n        langs = list(renpy.known_languages())\n        if None not in langs:\n            langs.insert(0, None)\n        return langs\n\n    # 2. Cria uma camada invisível e indestrutível por cima de tudo no motor\n    if \"camada_idioma_mod\" not in config.layers:\n        config.layers.append(\"camada_idioma_mod\")\n\n    def _tbx_tela_de_config_ativa():\n        # Botao so na tela de configuracoes/preferencias do jogo\n        for nome in (\"preferences\", \"prefs\", \"config\", \"settings\", \"opcoes\", \"configuracoes\"):\n            try:\n                if renpy.get_screen(nome):\n                    return True\n            except Exception:\n                pass\n        return False\n\n    def manter_botao_ativo():\n        mostrar = _tbx_tela_de_config_ativa()\n        on = renpy.get_screen(\"botao_flutuante_idioma\", layer=\"camada_idioma_mod\")\n        if mostrar and not on:\n            renpy.show_screen(\"botao_flutuante_idioma\", _layer=\"camada_idioma_mod\")\n        elif not mostrar and on:\n            renpy.hide_screen(\"botao_flutuante_idioma\", layer=\"camada_idioma_mod\")\n\n    config.interact_callbacks.append(manter_botao_ativo)\n\n    # 4. Mantém o atalho de teclado 'L' como redundância\n    config.keymap[\"abrir_menu_idioma\"] = [\"l\", \"L\"]\n    config.underlay.append(renpy.Keymap(abrir_menu_idioma=lambda: renpy.run(ShowMenu(\"menu_idiomas_universal\"))))\n\n# A TELA DO BOTÃO\nscreen botao_flutuante_idioma():\n    # Visivel apenas na tela de configuracoes\n    if _tbx_tela_de_config_ativa():\n        textbutton \"🌐 Idioma\":\n            align (0.98, 0.02)\n            text_size 22\n            action ShowMenu(\"menu_idiomas_universal\")\n\n# O MENU DE IDIOMAS EM SI\nscreen menu_idiomas_universal():\n    tag menu\n    modal True\n    add \"#000a\"\n    \n    frame:\n        align (0.5, 0.5)\n        padding (40, 40)\n        \n        vbox:\n            spacing 20\n            text \"Selecione o Idioma / Language\" size 30 xalign 0.5 bold True\n            \n            for lang in obter_idiomas():\n                $ nome = lang.capitalize() if lang else \"Original / Default\"\n                textbutton nome:\n                    xalign 0.5\n                    text_size 25\n                    action [Language(lang), Return()]\n            \n            null height 20\n            textbutton \"Fechar / Close\":\n                xalign 0.5\n                text_size 25\n                action Return()\n"

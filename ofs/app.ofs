@@ -1,0 +1,2037 @@
+// TBX Translator (OFS) - logica da interface: estado, acoes, tarefas e quadro (ON_FRAME).
+// Porte da parte de app de src/ui/*.rs (mod.rs, tabs/*, modals.rs, dialogs.rs, title_bar.rs).
+// A tela (layout, abas, menus, atalhos, dialogos) fica em app.oal; cada acao de la chama uma
+// funcao daqui.
+//
+// Regras deste arquivo:
+//  - Os motores (renpy_extractor, unity_extractor, ...) rodam em tarefas.rodar (thread). Dentro
+//    dessas threads so se usa o motor e tarefas.*: nunca oal.* nem json.* (pool global).
+//  - A thread de atualizacao so busca o JSON; a interpretacao e feita aqui (thread principal).
+//  - Mensagens de tarefas chegam no ON_FRAME (app.quadro), que so roda com oal.set_animating(true).
+//  - Textos de botoes/titulos: i18n.tx(chave, padrao em portugues).
+//
+// Indices de telas (ordem no app.oal): 0 principal, 1 selecionar_jogo, 2 motores, 3 alerta,
+// 4 cancelar, 5 sobrescrever, 6 temas, 7 tags, 8 info, 9 injecao_unity, 10 criar_patch,
+// 11 escolher, 12 changelog, 13 editor, 14 fontes, 15 atualizacoes.
+
+attach {fs}
+attach {zip}
+attach {json}
+attach {process}
+attach {desktop}
+attach {utf8}
+attach {F:core/paths.ofs}
+
+namespace app {
+    // ---- telas ----
+    forge T_PRINCIPAL: stone = 0;
+    forge T_SELECIONAR: stone = 1;
+    forge T_MOTORES: stone = 2;
+    forge T_ALERTA: stone = 3;
+    forge T_CANCELAR: stone = 4;
+    forge T_SOBRESCREVER: stone = 5;
+    forge T_TEMAS: stone = 6;
+    forge T_TAGS: stone = 7;
+    forge T_INFO: stone = 8;
+    forge T_INJECAO: stone = 9;
+    forge T_PATCH: stone = 10;
+    forge T_ESCOLHER: stone = 11;
+    forge T_CHANGELOG: stone = 12;
+    forge T_EDITOR: stone = 13;
+    forge T_FONTES: stone = 14;
+    forge T_ATUALIZACOES: stone = 15;
+
+    // ---- estado ----
+    forge cfg: AppConfig;
+    forge aba: stone = 0;                    // 0 Traduzir, 1 Logs, 2 Ferramentas, 3 Configuracoes
+    forge motor: stone = 0;                  // 0 Ren'Py, 1 Unity, 2 Godot, 3 Unreal
+    forge auto_detectar: bool = true;
+    forge status: obsidian = "";
+    forge status_ok: bool = false;
+    forge rod: Array<stone> = [0, 0, 0, 0, 0, 0];      // rodando: 0-3 motores, 4 atualizacao, 5 fontes
+    forge feito: Array<stone> = [0, 0, 0, 0, 0, 0];
+    forge total: Array<stone> = [0, 0, 0, 0, 0, 0];
+    // Cada sessão guarda suas linhas em ordem, com acesso direto pela tabela.
+    forge logs: Array<Array<obsidian>> = [];
+    forge logs_titulo: Array<obsidian> = [];
+    forge log_ativo: stone = 0;
+    forge fila_em_lote: bool = false;
+    forge log_motor: Array<stone> = [0, 0, 0, 0];      // aba de log de cada motor
+    forge animando: bool = false;
+
+    forge alerta_erro: bool = false;
+    forge alerta_titulo: obsidian = "";
+    forge alerta_msg: obsidian = "";
+    forge escolha_modo: stone = 0;           // 0 origem, 1 alvo, 2 idioma da interface, 3 motor de traducao
+    forge motores_aba: stone = 0;
+    forge tags_aba: stone = 0;
+    forge tags_pers: obsidian = "";
+    forge tags_jogo: obsidian = "";
+    forge inj_dinamica: bool = true;
+    forge patch_destino: obsidian = "";
+    forge patch_zip: bool = true;
+    forge patch_embed: bool = true;
+    forge fontes_motor: stone = 0;
+    forge fontes_lista: Array<obsidian> = [];
+    forge fontes_msg: obsidian = "";
+    forge fontes_msg_erro: bool = false;
+    forge info_titulo: obsidian = "";
+    forge info_texto: obsidian = "";
+    forge upd_checando: bool = false;
+    forge upd_silencioso: bool = false;
+    forge upd_tem: bool = false;
+    forge upd_tag: obsidian = "";
+    forge upd_nome: obsidian = "";
+    forge upd_url: obsidian = "";
+    forge upd_corpo: obsidian = "";
+    forge upd_status: obsidian = "";
+    forge changelog: obsidian = "";
+    forge ver_changelog: bool = false;
+
+    // ---- textos e utilitarios ----
+    // texto do locale (pt-BR por padrao); so para chaves que existem em locales/*.json
+    vein L(chave: obsidian) -> obsidian { return i18n.t(chave); }
+
+    // indice do vetor de estado: 0-3 motores, 4 atualizacao (MOTOR_GERAL), 5 fontes
+    vein _ix(m: stone) -> stone {
+        if (m == 9) { return 4; }
+        if (m == 5) { return 5; }
+        if (m < 0 || m > 3) { return 0; }
+        return m;
+    }
+
+    vein _nome_arquivo(caminho: obsidian) -> obsidian {
+        forge i = ofs_str_len(caminho) - 1;
+        while (i >= 0 && ofs_str_char_at_known(caminho, i) != 47 && ofs_str_char_at_known(caminho, i) != 92) { i--; }
+        return ofs_str_substr(caminho, i + 1, ofs_str_len(caminho) - i - 1);
+    }
+
+    // pasta do caminho (se for arquivo, a pasta que o contem; senao o proprio caminho)
+    vein _pai(caminho: obsidian) -> obsidian {
+        if (paths.pasta_existe(caminho)) { return caminho; }
+        forge i = ofs_str_len(caminho) - 1;
+        while (i >= 0 && ofs_str_char_at_known(caminho, i) != 47 && ofs_str_char_at_known(caminho, i) != 92) { i--; }
+        if (i <= 0) { return "."; }
+        return ofs_str_substr(caminho, 0, i);
+    }
+
+    vein _termina_ci(s: obsidian, suf: obsidian) -> bool {
+        forge a = editor_ui._minusc(s);
+        forge b = editor_ui._minusc(suf);
+        forge n = ofs_str_len(a);
+        forge m = ofs_str_len(b);
+        if (n < m) { return false; }
+        return ofs_str_substr(a, n - m, m) == b;
+    }
+
+    vein _sem_extensao(nome: obsidian) -> obsidian {
+        forge i = ofs_str_len(nome) - 1;
+        while (i > 0 && ofs_str_char_at_known(nome, i) != 46) { i--; }
+        if (i <= 0) { return nome; }
+        return ofs_str_substr(nome, 0, i);
+    }
+
+    vein _caminho_de(m: stone) -> obsidian {
+        if (m == 1) { return cfg.caminho_jogo_unity; }
+        if (m == 2) { return cfg.caminho_jogo_godot; }
+        if (m == 3) { return cfg.caminho_jogo_unreal; }
+        return cfg.caminho_jogo_renpy;
+    }
+
+    vein _set_caminho(m: stone, p: obsidian) -> void {
+        if (m == 1) { cfg.caminho_jogo_unity = p; }
+        else if (m == 2) { cfg.caminho_jogo_godot = p; }
+        else if (m == 3) { cfg.caminho_jogo_unreal = p; }
+        else { cfg.caminho_jogo_renpy = p; }
+    }
+
+    vein caminho() -> obsidian { return _caminho_de(motor); }
+
+    vein _motor_do_modo(modo: obsidian) -> stone {
+        if (modo == "unity") { return 1; }
+        if (modo == "godot") { return 2; }
+        if (modo == "unreal") { return 3; }
+        return 0;
+    }
+
+    vein _modo_do_motor(m: stone) -> obsidian {
+        if (m == 1) { return "unity"; }
+        if (m == 2) { return "godot"; }
+        if (m == 3) { return "unreal"; }
+        return "renpy";
+    }
+
+    vein nome_motor(m: stone) -> obsidian {
+        if (m == 1) { return "Unity"; }
+        if (m == 2) { return "Godot"; }
+        if (m == 3) { return "Unreal"; }
+        return "Ren'Py";
+    }
+
+    // ---- logs ----
+    // aba de log com este titulo (cria se preciso) e torna-a ativa
+    vein _aba_log(titulo: obsidian) -> stone {
+        forge i = 0;
+        while (i < ofs_array_len(logs_titulo)) {
+            if (ofs_array_get(logs_titulo, i) == titulo) {
+                log_ativo = i;
+                return i;
+            }
+            i++;
+        }
+        ofs_array_push(logs_titulo, titulo);
+        forge linhas: Array<obsidian> = [];
+        ofs_array_push(logs, linhas);
+        log_ativo = ofs_array_len(logs_titulo) - 1;
+        return log_ativo;
+    }
+
+    // acrescenta uma linha na aba idx (quebras de linha viram " | ")
+    vein _log_em(idx: stone, texto: obsidian) -> void {
+        if (idx < 0 || idx >= ofs_array_len(logs)) { return; }
+        forge t = editor_ui._trim(texto);
+        forge limpo = t;
+        if (ofs_str_contains(t, "\n") || ofs_str_contains(t, "\r")) {
+            limpo = "";
+            forge i = 0;
+            while (i < ofs_str_len(t)) {
+                if (ofs_str_char_at_known(t, i) == 10 || ofs_str_char_at_known(t, i) == 13) { limpo = limpo + " | "; }
+                else { limpo = limpo + ofs_str_substr(t, i, 1); }
+                i++;
+            }
+        }
+        forge linhas = _linhas_de(idx);
+        ofs_array_push(linhas, limpo);
+    }
+
+    vein _linhas_de(idx: stone) -> Array<obsidian> {
+        return ofs_array_get(logs, idx);
+    }
+
+    // linha no log do motor m (aba do motor; atualizacao e fontes vao para a Geral)
+    vein _log(m: stone, texto: obsidian) -> void {
+        forge ix = _ix(m);
+        if (ix >= 4) {
+            _log_em(0, texto);
+            return;
+        }
+        _log_em(ofs_array_get(log_motor, ix), texto);
+    }
+
+    vein log_vis_count() -> stone { return ofs_array_len(_linhas_de(log_ativo)); }
+    vein log_vis_texto(i: stone) -> obsidian { return ofs_array_get(_linhas_de(log_ativo), i); }
+
+    // ultimas 15 linhas da aba do motor atual (aba Traduzir)
+    vein resumo_count() -> stone {
+        forge n = ofs_array_len(_linhas_de(ofs_array_get(log_motor, motor)));
+        if (n > 15) { return 15; }
+        return n;
+    }
+    vein resumo_texto(i: stone) -> obsidian {
+        forge arr = _linhas_de(ofs_array_get(log_motor, motor));
+        forge ini = ofs_array_len(arr) - resumo_count();
+        return ofs_array_get(arr, ini + i);
+    }
+
+    vein nome_aba_log() -> obsidian {
+        if (log_ativo < 0 || log_ativo >= ofs_array_len(logs_titulo)) { return ""; }
+        return ofs_array_get(logs_titulo, log_ativo);
+    }
+
+    vein aba_log(passo: stone) -> void {
+        forge n = ofs_array_len(logs_titulo);
+        if (n == 0) { return; }
+        log_ativo = (log_ativo + passo + n) % n;
+        oal.refresh();
+    }
+
+    vein limpar_log() -> void {
+        if (log_ativo < 0 || log_ativo >= ofs_array_len(logs)) { return; }
+        forge vazio: Array<obsidian> = [];
+        ofs_array_set(logs, log_ativo, vazio);
+        oal.refresh();
+    }
+
+    vein copiar_log() -> void {
+        if (log_ativo < 0 || log_ativo >= ofs_array_len(logs)) { return; }
+        forge arr = _linhas_de(log_ativo);
+        forge partes = "";
+        forge k = 0;
+        while (k < ofs_array_len(arr)) {
+            if (k > 0) { partes = partes + "\n"; }
+            partes = partes + ofs_array_get(arr, k);
+            k++;
+        }
+        oal.clipboard_set(partes);
+        oal.toast("Logs copiados");
+    }
+
+    // fecha a aba de log (a Geral nao fecha): reconstroi as listas sem a aba
+    vein fechar_aba_log() -> void {
+        if (log_ativo <= 0 || log_ativo >= ofs_array_len(logs)) { return; }
+        forge k = log_ativo;
+        forge novos_t: Array<obsidian> = [];
+        forge novos_logs: Array<Array<obsidian>> = [];
+        forge i = 0;
+        while (i < ofs_array_len(logs)) {
+            if (i != k) {
+                ofs_array_push(novos_t, ofs_array_get(logs_titulo, i));
+                ofs_array_push(novos_logs, _linhas_de(i));
+            }
+            i++;
+        }
+        logs_titulo = novos_t;
+        logs = novos_logs;
+        i = 0;
+        while (i < 4) {
+            if (ofs_array_get(log_motor, i) == k) { ofs_array_set(log_motor, i, 0); }
+            if (ofs_array_get(log_motor, i) > k) { ofs_array_set(log_motor, i, ofs_array_get(log_motor, i) - 1); }
+            i++;
+        }
+        log_ativo = k - 1;
+        oal.refresh();
+    }
+
+    vein _log_geral(texto: obsidian) -> void { _log_em(0, texto); }
+
+    // ---- alertas em telas modais da OAL ----
+    vein _alerta(erro: bool, titulo: obsidian, msg: obsidian) -> void {
+        alerta_erro = erro;
+        alerta_titulo = titulo;
+        alerta_msg = msg;
+        oal.go(T_ALERTA);
+    }
+
+    vein alerta_titulo_atual() -> obsidian { return alerta_titulo; }
+    vein alerta_texto_atual() -> obsidian { return alerta_msg; }
+    vein alerta_eh_erro() -> bool { return alerta_erro; }
+    vein fechar_alerta() -> void { oal.back(); }
+
+    vein _som(efeito: stone) -> void {
+        sound.tocar(efeito, cfg.efeitos_sonoros);
+        _atualizar_animacao();
+    }
+
+    // o ON_FRAME fica ativo enquanto ha tarefa, atualizacao ou som
+    vein _precisa_quadros() -> bool {
+        if (fila_em_lote || upd_checando) { return true; }
+        if (rod[0] != 0 || rod[1] != 0 || rod[2] != 0 || rod[3] != 0 || rod[4] != 0 || rod[5] != 0) { return true; }
+        return sound.ativo();
+    }
+
+    vein _atualizar_animacao() -> void {
+        forge quer = _precisa_quadros();
+        if (quer != animando) {
+            animando = quer;
+            oal.set_animating(quer);
+        }
+    }
+
+    // ---- deteccao do jogo (porte de detect_game_type) ----
+    vein _pck_ok(c: obsidian) -> bool {
+        forge ok = false;
+        tremor {
+            forge p = godot_extractor.locate_pck(c);
+            ok = ofs_str_len(p) > 0;
+        } catch (e: obsidian) {
+            ok = false;
+        }
+        return ok;
+    }
+
+    vein _detectar() -> void {
+        forge c = caminho();
+        if (ofs_str_len(c) == 0) {
+            status = "";
+            status_ok = false;
+            return;
+        }
+        if (!fs.exists(c)) {
+            status = "Caminho não encontrado";
+            status_ok = false;
+            return;
+        }
+        forge pai = _pai(c);
+        forge detectado = motor;
+        forge backend = unity_extractor.detect_unity_backend(c);
+        if (ofs_str_len(backend) > 0) { detectado = 1; }
+        else if (paths.pasta_existe(pai + "/game")) { detectado = 0; }
+        else if (paths.pasta_existe(pai + "/Engine") || paths.pasta_existe(pai + "/Binaries") || paths.pasta_existe(pai + "/Content/Paks") || _termina_ci(c, ".uproject")) { detectado = 3; }
+        else if (_termina_ci(c, ".pck") || _pck_ok(c)) { detectado = 2; }
+        if (detectado != motor) {
+            motor = detectado;
+            cfg.modo_jogo = _modo_do_motor(motor);
+            _set_caminho(motor, c);
+        }
+        if (motor == 0) {
+            if (paths.pasta_existe(pai + "/game")) {
+                status = "Jogo Ren'Py detectado";
+                status_ok = true;
+            } else {
+                status = "Não parece um jogo Ren'Py válido";
+                status_ok = false;
+            }
+        } else if (motor == 1) {
+            if (ofs_str_len(backend) > 0) {
+                status = "Jogo Unity detectado (" + backend + ")";
+                status_ok = true;
+            } else {
+                status = "Não parece um jogo Unity válido";
+                status_ok = false;
+            }
+        } else if (motor == 2) {
+            if (_termina_ci(c, ".pck")) {
+                status = "Arquivo PCK do Godot detectado";
+                status_ok = true;
+            } else if (!paths.pasta_existe(c)) {
+                status = "Jogo Godot detectado";
+                status_ok = true;
+            } else {
+                status = "Arquivo PCK ou Executável não reconhecido";
+                status_ok = false;
+            }
+        } else {
+            if (paths.pasta_existe(pai + "/Engine") || paths.pasta_existe(pai + "/Binaries") || paths.pasta_existe(pai + "/Content/Paks") || _termina_ci(c, ".uproject")) {
+                status = "Jogo Unreal Engine detectado";
+                status_ok = true;
+            } else {
+                status = "Não parece um jogo Unreal Engine válido";
+                status_ok = false;
+            }
+        }
+    }
+
+    // ---- escolha de jogo ----
+    vein abrir_seletor() -> void { oal.go(T_SELECIONAR); }
+
+    vein procurar_jogo() -> void {
+        forge escolhido = oal.open_file("Selecione o executável ou PCK do jogo", "*");
+        if (ofs_str_len(escolhido) == 0) { return; }
+        _definir_jogo(escolhido);
+    }
+
+    vein _definir_jogo(p: obsidian) -> void {
+        _set_caminho(motor, p);
+        _detectar();
+        if (status_ok) {
+            salvar_config();
+        }
+        oal.refresh();
+    }
+
+    // arquivo solto na janela (on drop)
+    vein soltar(caminho_solto: obsidian) -> void {
+        _definir_jogo(caminho_solto);
+        oal.toast("Jogo: " + _nome_arquivo(caminho_solto));
+    }
+
+    vein alternar_auto(v: stone) -> void {
+        auto_detectar = v == 1;
+        oal.refresh();
+    }
+
+    vein forcar_motor(m: stone) -> void {
+        forge c = caminho();
+        motor = m;
+        cfg.modo_jogo = _modo_do_motor(m);
+        _set_caminho(m, c);
+        _detectar();
+        oal.refresh();
+    }
+
+    vein confirmar_jogo() -> void {
+        if (!status_ok) {
+            oal.toast("Escolha um jogo reconhecido");
+            return;
+        }
+        salvar_config();
+        oal.back();
+        oal.refresh();
+    }
+
+    vein sem_jogo() -> bool { return ofs_str_len(caminho()) == 0; }
+    vein tem_jogo() -> bool { return ofs_str_len(caminho()) > 0; }
+    // a aba Geral (0) nao fecha
+    vein aba_log_fechavel() -> bool { return log_ativo > 0; }
+    vein status_texto() -> obsidian { return status; }
+    vein jogo_titulo() -> obsidian { return "Jogo selecionado (" + nome_motor(motor) + ")"; }
+    vein auto_on() -> bool { return auto_detectar; }
+    vein caminho_texto() -> obsidian {
+        if (ofs_str_len(caminho()) == 0) { return "Nenhum jogo selecionado..."; }
+        return caminho();
+    }
+    vein caminho_ui_noop(_texto: obsidian) -> void { }
+
+    // ---- pasta e idiomas ----
+    vein pasta() -> obsidian { return cfg.pasta_traducao; }
+    vein definir_pasta(texto: obsidian) -> void { cfg.pasta_traducao = texto; }
+
+    vein _lista_modo(modo: stone) -> Array<obsidian> {
+        if (modo == 3) { return app_config.MOTORES_API; }
+        if (modo == 2 || modo == 1) { return api.ALL_LANGUAGES; }
+        forge l: Array<obsidian> = ["Detectar Automaticamente"];
+        forge i = 0;
+        while (i < ofs_array_len(api.ALL_LANGUAGES)) {
+            ofs_array_push(l, ofs_array_get(api.ALL_LANGUAGES, i));
+            i++;
+        }
+        return l;
+    }
+
+    vein abrir_escolha(modo: stone) -> void {
+        escolha_modo = modo;
+        oal.go(T_ESCOLHER);
+    }
+
+    vein escolha_titulo() -> obsidian {
+        if (escolha_modo == 0) { return "Idioma de origem"; }
+        if (escolha_modo == 1) { return "Idioma de destino"; }
+        if (escolha_modo == 2) { return "Idioma da interface"; }
+        return "Motor de tradução";
+    }
+
+    vein escolha_count() -> stone { return ofs_array_len(_lista_modo(escolha_modo)); }
+    vein escolha_nome(i: stone) -> obsidian { return ofs_array_get(_lista_modo(escolha_modo), i); }
+    vein escolha_sub(i: stone) -> obsidian {
+        if (escolha_modo == 1 || escolha_modo == 2) { return api.get_lang_code(ofs_array_get(_lista_modo(escolha_modo), i)); }
+        return "";
+    }
+
+    // escolhe o item i da lista do modo atual (tela de escolha: fecha depois)
+    vein escolher(i: stone) -> void {
+        _aplicar_escolha(escolha_modo, i);
+        oal.back();
+    }
+
+    // aplica a escolha i do modo (0 origem, 1 destino, 2 idioma do app, 3 motor de traducao)
+    vein _aplicar_escolha(modo: stone, i: stone) -> void {
+        forge lista = _lista(modo);
+        if (i < 0 || i >= ofs_array_len(lista)) { return; }
+        forge n = ofs_array_get(lista, i);
+        if (modo == 0) {
+            cfg.idioma_origem = n;
+        } else if (modo == 1) {
+            cfg.idioma_alvo = n;
+            cfg.pasta_traducao = renpy_extractor.language_identifier(n);
+        } else if (modo == 2) {
+            cfg.ui_language = api.get_lang_code(n);
+            i18n.definir(cfg.ui_language);
+        } else {
+            cfg.motor_api = n;
+        }
+        salvar_config();
+        oal.refresh();
+    }
+
+    // ---- listas suspensas (select): fonte, indice atual e acao de cada uma ----
+    forge _l_origem: Array<obsidian> = [];
+
+    // a lista de origem (com "Detectar Automaticamente") e montada uma vez so
+    vein _lista(modo: stone) -> Array<obsidian> {
+        if (modo == 0) {
+            if (ofs_array_len(_l_origem) == 0) { _l_origem = _lista_modo(0); }
+            return _l_origem;
+        }
+        return _lista_modo(modo);
+    }
+
+    vein _idx_de(modo: stone, nome: obsidian) -> stone {
+        forge l = _lista(modo);
+        forge i = 0;
+        while (i < ofs_array_len(l)) {
+            if (ofs_array_get(l, i) == nome) { return i; }
+            i++;
+        }
+        return 0;
+    }
+
+    vein origens_count() -> stone { return ofs_array_len(_lista(0)); }
+    vein origens_nome(i: stone) -> obsidian { return ofs_array_get(_lista(0), i); }
+    vein alvos_count() -> stone { return ofs_array_len(_lista(1)); }
+    vein alvos_nome(i: stone) -> obsidian { return ofs_array_get(_lista(1), i); }
+    vein idiomas_app_count() -> stone { return ofs_array_len(_lista(2)); }
+    vein idiomas_app_nome(i: stone) -> obsidian { return ofs_array_get(_lista(2), i); }
+    vein motores_api_count() -> stone { return ofs_array_len(_lista(3)); }
+    vein motores_api_nome(i: stone) -> obsidian { return ofs_array_get(_lista(3), i); }
+
+    vein origem_idx() -> stone { return _idx_de(0, cfg.idioma_origem); }
+    vein alvo_idx() -> stone { return _idx_de(1, cfg.idioma_alvo); }
+    vein motor_api_idx() -> stone { return _idx_de(3, cfg.motor_api); }
+    // o idioma da interface e guardado como codigo de locale (pt_BR, en_US, es...): casa pelo
+    // codigo exato e, se nao houver, pelo idioma base (pt_BR -> pt)
+    vein idioma_app_idx() -> stone {
+        forge l = _lista(2);
+        forge ui = cfg.ui_language;
+        forge base = ui;
+        forge k = 0;
+        while (k < ofs_str_len(ui)) {
+            forge c = ofs_str_char_at(ui, k);
+            if (c == 95 || c == 45) { base = ofs_str_substr(ui, 0, k); break; }
+            k++;
+        }
+        forge achou_base = -1;
+        forge i = 0;
+        while (i < ofs_array_len(l)) {
+            forge cod = api.get_lang_code(ofs_array_get(l, i));
+            if (cod == ui || _troca(cod, "-", "_") == ui) { return i; }
+            if (achou_base < 0 && (cod == base || _troca(cod, "-", "_") == base)) { achou_base = i; }
+            i++;
+        }
+        if (achou_base >= 0) { return achou_base; }
+        return 0;
+    }
+
+    vein _troca(s: obsidian, a: obsidian, b: obsidian) -> obsidian {
+        forge out = "";
+        forge i = 0;
+        while (i < ofs_str_len(s)) {
+            if (ofs_str_eq(ofs_str_substr(s, i, ofs_str_len(a)), a)) { out = out + b; i = i + ofs_str_len(a); }
+            else { out = out + ofs_str_substr(s, i, 1); i++; }
+        }
+        return out;
+    }
+
+    vein set_origem(i: stone) -> void { _aplicar_escolha(0, i); }
+    vein set_alvo(i: stone) -> void { _aplicar_escolha(1, i); }
+    vein set_idioma_app(i: stone) -> void { _aplicar_escolha(2, i); }
+    vein set_motor_api(i: stone) -> void { _aplicar_escolha(3, i); }
+
+    // links do projeto (os mesmos botoes do Rust)
+    vein abrir_link(qual: stone) -> void {
+        forge url = "https://github.com/Samwns/TBX-Translator";
+        if (qual == 1) { url = "https://discord.gg/xsxhvWgWBz"; }
+        if (qual == 2) { url = "https://ko-fi.com/samwns"; }
+        if (qual == 3) { url = "https://samwns.github.io/TBX-Translator/"; }
+        oal.open_url(url);
+    }
+
+    // ---- godot e unreal: estrategias ----
+    vein estrategia_godot() -> obsidian {
+        if (cfg.godot_injection_mode == "force_slot") { return "Forçar idioma nativo"; }
+        if (cfg.godot_injection_mode == "direct_patch") { return "Patch direto de arquivos"; }
+        return "Automático (recomendado)";
+    }
+
+    vein ciclar_godot() -> void {
+        if (cfg.godot_injection_mode == "auto") { cfg.godot_injection_mode = "force_slot"; }
+        else if (cfg.godot_injection_mode == "force_slot") { cfg.godot_injection_mode = "direct_patch"; }
+        else { cfg.godot_injection_mode = "auto"; }
+        oal.refresh();
+    }
+
+    // locales nativos do Godot (detect_native_locales); vazio se nao houver
+    vein _locales_godot() -> Array<obsidian> {
+        forge r: Array<obsidian> = [];
+        tremor {
+            forge info = godot_extractor.detect_native_locales(caminho());
+            forge i = 0;
+            while (i < ofs_array_len(info.codigos)) {
+                ofs_array_push(r, ofs_array_get(info.codigos, i));
+                i++;
+            }
+        } catch (e: obsidian) {
+            forge nada = 0;
+        }
+        return r;
+    }
+
+    vein ciclar_slot() -> void {
+        forge l = _locales_godot();
+        if (ofs_array_len(l) == 0) { return; }
+        forge k = 0;
+        forge i = 0;
+        while (i < ofs_array_len(l)) {
+            if (ofs_array_get(l, i) == cfg.godot_force_locale) { k = (i + 1) % ofs_array_len(l); }
+            i++;
+        }
+        cfg.godot_force_locale = ofs_array_get(l, k);
+        oal.refresh();
+    }
+
+    vein estrategia_unreal() -> obsidian {
+        if (cfg.unreal_injection_mode == "dynamic") { return "Tradução Dinâmica (UE4SS)"; }
+        return "Criar Patch Estático (.pak/.locres) (Recomendado)";
+    }
+
+    vein ciclar_unreal() -> void {
+        if (cfg.unreal_injection_mode == "dynamic") { cfg.unreal_injection_mode = "static"; }
+        else { cfg.unreal_injection_mode = "dynamic"; }
+        oal.refresh();
+    }
+
+    // ---- progresso ----
+    vein mostra_progresso() -> bool { return rod[motor] != 0 || ofs_array_get(total, motor) > 0; }
+    vein pct_progresso() -> stone {
+        if (ofs_array_get(total, motor) <= 0) { return 0; }
+        return ofs_array_get(feito, motor) * 100 / ofs_array_get(total, motor);
+    }
+    // barra animada (como progress.rs do Rust): por mil e o texto "12.3%"
+    vein pm_progresso() -> stone {
+        if (ofs_array_get(total, motor) <= 0) { return 0; }
+        return ofs_array_get(feito, motor) * 1000 / ofs_array_get(total, motor);
+    }
+    vein pct_texto() -> obsidian {
+        forge pm = pm_progresso();
+        return ofs_stone_to_obsidian(pm / 10) + "." + ofs_stone_to_obsidian(pm % 10) + "%";
+    }
+    vein texto_progresso() -> obsidian {
+        if (ofs_array_get(total, motor) <= 0) { return "Iniciando processamento..."; }
+        return "Traduzindo: " + ofs_stone_to_obsidian(ofs_array_get(feito, motor)) + " / " + ofs_stone_to_obsidian(ofs_array_get(total, motor)) + " itens";
+    }
+    vein rodando_atual() -> bool { return ofs_array_get(rod, motor) != 0; }
+
+    // ---- traducao ----
+    // ja existe traducao gerada para o motor atual (botao Criar patch)
+    vein tem_traducao() -> bool {
+        forge base = _pai(caminho());
+        if (motor == 0) {
+            return paths.pasta_existe(base + "/game/tl/" + renpy_extractor.language_identifier(cfg.pasta_traducao));
+        }
+        if (motor == 1) { return fs.exists(unity_extractor.output_folder(caminho(), cfg.pasta_traducao, cfg.idioma_alvo) + "/translated_texts.json"); }
+        if (motor == 2) { return fs.exists(godot_extractor.output_folder(caminho(), cfg.pasta_traducao, cfg.idioma_alvo) + "/translation.json"); }
+        return fs.exists(unreal_extractor.output_folder(caminho(), cfg.pasta_traducao, cfg.idioma_alvo) + "/translation.json");
+    }
+
+    // a pasta de traducao ja existe (pergunta antes de sobrescrever)
+    vein _pasta_traducao_existe() -> bool {
+        forge base = _pai(caminho());
+        forge nome = cfg.pasta_traducao;
+        if (ofs_str_len(nome) == 0) { nome = "portuguese"; }
+        if (motor == 0) { return paths.pasta_existe(base + "/game/tl/" + renpy_extractor.language_identifier(cfg.pasta_traducao)); }
+        if (motor == 1) { return paths.pasta_existe(base + "/TBX_Workspace_" + nome); }
+        return paths.pasta_existe(base + "/TBX_Workspace_Godot_" + nome);
+    }
+
+    vein iniciar() -> void {
+        if (ofs_str_len(caminho()) == 0) {
+            _alerta(true, "Atenção", "Selecione a pasta do jogo");
+            return;
+        }
+        if (rodando_atual()) { return; }
+        if (_pasta_traducao_existe()) {
+            oal.go(T_SOBRESCREVER);
+            return;
+        }
+        _iniciar_traducao(false);
+    }
+
+    vein sobrescrever_limpar() -> void {
+        oal.back();
+        _iniciar_traducao(true);
+    }
+
+    vein atualizar_existente() -> void {
+        oal.back();
+        _iniciar_traducao(false);
+    }
+
+    vein _iniciar_traducao(sobrescrever: bool) -> void {
+        forge m = motor;
+        forge exe = caminho();
+        rod[m] = 1;
+        feito[m] = 0;
+        total[m] = 0;
+        log_motor[m] = _aba_log(_nome_arquivo(exe));
+        _log(m, "Motor de tradução: " + cfg.motor_api);
+        _log(m, "[Idiomas] source='" + cfg.idioma_origem + "', target='" + cfg.idioma_alvo + "'");
+        forge pasta_c = cfg.pasta_traducao;
+        forge src = api.get_lang_code(cfg.idioma_origem);
+        forge tgt = api.get_lang_code(cfg.idioma_alvo);
+        forge keep = cfg.manter_estrutura_original;
+        forge nomes = cfg.traduzir_nomes_personagens_renpy;
+        forge threads = 1;
+        if (cfg.usar_multi_trad) { threads = cfg.threads_ativas; }
+        forge api_m = cfg.motor_api;
+        forge cfgc = app_config.copiar(cfg);
+        _atualizar_animacao();
+        oal.refresh();
+        forge pivo = cfg.usar_traducao_pivo;
+        forge tags = _tags_ativas(m);
+        if (m == 0) {
+            tarefas.rodar(m, geode () -> void { _trab_renpy(exe, pasta_c, src, tgt, keep, nomes, threads, api_m, sobrescrever, pivo, tags); });
+        } else if (m == 1) {
+            tarefas.rodar(m, geode () -> void { _trab_unity(exe, pasta_c, src, tgt, threads, api_m, sobrescrever, pivo, tags); });
+        } else if (m == 2) {
+            tarefas.rodar(m, geode () -> void { _trab_godot(exe, pasta_c, src, tgt, threads, api_m, sobrescrever, pivo, tags); });
+        } else {
+            tarefas.rodar(m, geode () -> void { _trab_unreal(exe, pasta_c, src, tgt, threads, api_m, sobrescrever, pivo, tags); });
+        }
+    }
+
+    // erro de um motor (roda na thread): cancelamento ou falha, com as mensagens do Rust
+    vein _erro_motor(m: stone, e: obsidian, rotulo_log: obsidian, rotulo: obsidian) -> void {
+        if (ofs_str_contains(e, "Cancelado")) {
+            tarefas.cancelou(m);
+            return;
+        }
+        tarefas.log(m, "[" + rotulo_log + "] " + e);
+        tarefas.erro(m, rotulo + e);
+    }
+
+    // Tags ativas para o motor (get_active_tags do Rust): padrao do motor + personalizadas + do jogo
+    vein _tags_ativas(m: stone) -> Array<obsidian> {
+        forge r: Array<obsidian> = [];
+        forge padrao: Array<obsidian> = [];
+        if (m == 0) { padrao = ["[name]", "[player_name]", "{b}", "{/b}", "{i}", "{/i}", "{u}", "{/u}", "{color}", "{/color}", "{w}", "{p}", "{nw}"]; }
+        if (m == 1) { padrao = ["<b>", "</b>", "<i>", "</i>", "<u>", "</u>", "<color>", "</color>", "<size>", "</size>"]; }
+        if (m == 2) { padrao = ["[b]", "[/b]", "[i]", "[/i]", "[u]", "[/u]", "[color]", "[/color]"]; }
+        forge i = 0;
+        while (i < ofs_array_len(padrao)) {
+            ofs_array_push(r, ofs_array_get(padrao, i));
+            i++;
+        }
+        if (cfg.usa_tags_personalizadas && fs.exists(_arquivo_tags_pers())) {
+            forge pers = editor_ui._linhas(fs.read(_arquivo_tags_pers()));
+            _acrescentar_linhas(r, pers);
+        }
+        if (cfg.usa_tags_jogo && ofs_str_len(caminho()) > 0 && fs.exists(_arquivo_tags_jogo())) {
+            forge jogo = editor_ui._linhas(fs.read(_arquivo_tags_jogo()));
+            _acrescentar_linhas(r, jogo);
+        }
+        return r;
+    }
+
+    vein _acrescentar_linhas(r: Array<obsidian>, linhas: Array<obsidian>) -> void {
+        forge i = 0;
+        while (i < ofs_array_len(linhas)) {
+            forge t = editor_ui._trim(ofs_array_get(linhas, i));
+            if (ofs_str_len(t) > 0) { ofs_array_push(r, t); }
+            i++;
+        }
+    }
+
+    vein _trab_renpy(exe: obsidian, pasta_c: obsidian, src: obsidian, tgt: obsidian, keep: bool, nomes: bool, threads: stone, api_m: obsidian, sobrescrever: bool, pivo: bool, tags: Array<obsidian>) -> void {
+        tremor {
+            renpy_extractor.extract_texts(exe, pasta_c, src, tgt, keep, nomes, threads, api_m, sobrescrever, pivo, tags, tarefas.MOTOR_RENPY);
+        } catch (e: obsidian) {
+            _erro_motor(tarefas.MOTOR_RENPY, e, "Erro", "Falha na tradução: ");
+        }
+    }
+
+    vein _trab_unity(exe: obsidian, pasta_c: obsidian, src: obsidian, tgt: obsidian, threads: stone, api_m: obsidian, sobrescrever: bool, pivo: bool, tags: Array<obsidian>) -> void {
+        tremor {
+            unity_extractor.extract_texts(exe, pasta_c, src, tgt, threads, api_m, sobrescrever, pivo, tags, tarefas.MOTOR_UNITY);
+        } catch (e: obsidian) {
+            _erro_motor(tarefas.MOTOR_UNITY, e, "Erro Unity", "Falha na extração Unity: ");
+        }
+    }
+
+    vein _trab_godot(exe: obsidian, pasta_c: obsidian, src: obsidian, tgt: obsidian, threads: stone, api_m: obsidian, sobrescrever: bool, pivo: bool, tags: Array<obsidian>) -> void {
+        tremor {
+            godot_extractor.extract_texts(exe, pasta_c, src, tgt, threads, api_m, sobrescrever, pivo, tags, tarefas.MOTOR_GODOT);
+        } catch (e: obsidian) {
+            _erro_motor(tarefas.MOTOR_GODOT, e, "Erro Godot", "Falha na extração Godot: ");
+        }
+    }
+
+    vein _trab_unreal(exe: obsidian, pasta_c: obsidian, src: obsidian, tgt: obsidian, threads: stone, api_m: obsidian, sobrescrever: bool, pivo: bool, tags: Array<obsidian>) -> void {
+        tremor {
+            unreal_extractor.extract_texts(exe, pasta_c, src, tgt, threads, api_m, sobrescrever, pasta_c, pivo, tags, tarefas.MOTOR_UNREAL);
+        } catch (e: obsidian) {
+            _erro_motor(tarefas.MOTOR_UNREAL, e, "Erro Unreal", "Falha na extração Unreal: ");
+        }
+    }
+
+    vein pedir_cancelar() -> void { oal.go(T_CANCELAR); }
+
+    vein confirmar_cancelar() -> void {
+        tarefas.cancelar(motor);
+        _log(motor, "[Aviso] Cancelamento solicitado pelo usuário...");
+        oal.back();
+        oal.refresh();
+    }
+
+    // ---- injecao ----
+    vein injetar() -> void {
+        if (ofs_str_len(caminho()) == 0) {
+            _alerta(true, "Atenção", "Selecione a pasta do jogo");
+            return;
+        }
+        if (rodando_atual()) { return; }
+        if (motor == 1) {
+            oal.go(T_INJECAO);
+            return;
+        }
+        forge m = motor;
+        forge exe = caminho();
+        forge tgt = api.get_lang_code(cfg.idioma_alvo);
+        forge src = api.get_lang_code(cfg.idioma_origem);
+        forge pasta_c = cfg.pasta_traducao;
+        forge estrat = cfg.godot_injection_mode;
+        forge slot = cfg.godot_force_locale;
+        rod[m] = 1;
+        feito[m] = 0;
+        total[m] = 0;
+        log_motor[m] = _aba_log(_nome_arquivo(exe) + " (Injeção)");
+        _atualizar_animacao();
+        oal.refresh();
+        if (m == 2) {
+            tarefas.rodar(m, geode () -> void { _trab_inj_godot(exe, pasta_c, src, tgt, estrat, slot); });
+        } else {
+            tarefas.rodar(m, geode () -> void { _trab_inj_unreal(exe, tgt, pasta_c); });
+        }
+    }
+
+    vein _trab_inj_godot(exe: obsidian, pasta_c: obsidian, src: obsidian, tgt: obsidian, estrat: obsidian, slot: obsidian) -> void {
+        tremor {
+            godot_extractor.inject_translation(exe, pasta_c, src, tgt, estrat, slot, tarefas.MOTOR_GODOT);
+        } catch (e: obsidian) {
+            tarefas.log(tarefas.MOTOR_GODOT, "[Erro Godot] " + e);
+            tarefas.erro(tarefas.MOTOR_GODOT, "Falha na injeção Godot: " + e);
+        }
+    }
+
+    vein _trab_inj_unreal(exe: obsidian, tgt: obsidian, pasta: obsidian) -> void {
+        tremor {
+            unreal_extractor.start_injection(exe, tgt, pasta);
+            tarefas.fim(tarefas.MOTOR_UNREAL, "Injeção (Modo Dinâmico) concluída!");
+        } catch (e: obsidian) {
+            tarefas.log(tarefas.MOTOR_UNREAL, "[Erro Unreal] " + e);
+            tarefas.erro(tarefas.MOTOR_UNREAL, "Falha na injeção Unreal: " + e);
+        }
+    }
+
+    vein confirmar_injecao_unity() -> void {
+        oal.back();
+        if (rodando_atual_unity()) { return; }
+        forge exe = caminho();
+        forge pasta_c = cfg.pasta_traducao;
+        forge tgt = api.get_lang_code(cfg.idioma_alvo);
+        rod[1] = 1;
+        feito[1] = 0;
+        total[1] = 0;
+        if (inj_dinamica) {
+            log_motor[1] = _aba_log(_nome_arquivo(exe) + " (Mod Dinâmico)");
+            forge backend = unity_extractor.detect_unity_backend(exe);
+            if (ofs_str_len(backend) == 0) {
+                rod[1] = 0;
+                _alerta(true, "Atenção", "Não foi possível determinar se o jogo é Mono ou IL2CPP.");
+                return;
+            }
+            forge b6 = cfg.usar_bepinex_6;
+            forge subst = cfg.substituir_todas_fontes_unity;
+            _atualizar_animacao();
+            oal.refresh();
+            tarefas.rodar(tarefas.MOTOR_UNITY, geode () -> void { _trab_unity_dinamico(exe, pasta_c, tgt, backend, b6, subst); });
+        } else {
+            log_motor[1] = _aba_log(_nome_arquivo(exe) + " (Injeção)");
+            _atualizar_animacao();
+            oal.refresh();
+            tarefas.rodar(tarefas.MOTOR_UNITY, geode () -> void { _trab_unity_nativo(exe, pasta_c, tgt); });
+        }
+    }
+
+    vein rodando_atual_unity() -> bool { return ofs_array_get(rod, 1) != 0; }
+
+    vein _trab_unity_nativo(exe: obsidian, pasta_c: obsidian, tgt: obsidian) -> void {
+        tremor {
+            unity_extractor.inject_texts(exe, pasta_c, tgt, tarefas.MOTOR_UNITY);
+            tarefas.fim(tarefas.MOTOR_UNITY, "Injeção Nativa Unity realizada com sucesso!");
+        } catch (e: obsidian) {
+            tarefas.log(tarefas.MOTOR_UNITY, "[Erro] " + e);
+            tarefas.erro(tarefas.MOTOR_UNITY, "Falha na injeção: " + e);
+        }
+    }
+
+    vein _trab_unity_dinamico(exe: obsidian, pasta_c: obsidian, tgt: obsidian, backend: obsidian, b6: bool, subst: bool) -> void {
+        tremor {
+            bepinex_installer.install_dynamic_translation(exe, pasta_c, tgt, backend, b6, subst, tarefas.MOTOR_UNITY);
+        } catch (e: obsidian) {
+            tarefas.log(tarefas.MOTOR_UNITY, "[Erro] " + e);
+            tarefas.erro(tarefas.MOTOR_UNITY, "Falha na injeção do mod: " + e);
+        }
+    }
+
+    vein inj_dinamica_set(v: stone) -> void {
+        inj_dinamica = v == 0;
+        oal.refresh();
+    }
+
+    // ---- patch ----
+    vein abrir_patch() -> void {
+        if (ofs_str_len(caminho()) == 0) {
+            _alerta(true, "Atenção", "Selecione a pasta do jogo");
+            return;
+        }
+        if (!tem_traducao()) {
+            _alerta(true, "Criar Patch", "Ainda não há tradução gerada para este jogo.");
+            return;
+        }
+        oal.go(T_PATCH);
+    }
+
+    vein patch_destino_set(t: obsidian) -> void { patch_destino = t; }
+    vein patch_embed_set(v: stone) -> void {
+        patch_embed = v == 0;
+        oal.refresh();
+    }
+    vein patch_zip_set(v: stone) -> void {
+        patch_zip = v == 0;
+        oal.refresh();
+    }
+    vein patch_embed_indice() -> stone {
+        if (patch_embed) { return 0; }
+        return 1;
+    }
+    vein patch_zip_indice() -> stone {
+        if (patch_zip) { return 0; }
+        return 1;
+    }
+
+    vein escolher_pasta_patch() -> void {
+        forge p = oal.pick_folder("Pasta de destino do patch");
+        if (ofs_str_len(p) > 0) { patch_destino = p; }
+        oal.refresh();
+    }
+
+    vein confirmar_patch() -> void {
+        forge dest = patch_destino;
+        if (ofs_str_len(dest) == 0) {
+            oal.back();
+            _alerta(true, "Criar Patch", "Escolha a pasta de destino do patch.");
+            return;
+        }
+        if (rodando_atual()) {
+            oal.back();
+            return;
+        }
+        forge m = motor;
+        forge exe = caminho();
+        forge alvo = cfg.idioma_alvo;
+        forge pasta_c = cfg.pasta_traducao;
+        forge zip = patch_zip;
+        forge embed = patch_embed;
+        forge base = _pai(exe);
+        forge stem = _sem_extensao(_nome_arquivo(exe));
+        forge codigo = api.get_lang_code(alvo);
+        forge pacote = stem + "_" + codigo + "_patch";
+        rod[m] = 1;
+        feito[m] = 0;
+        total[m] = 0;
+        log_motor[m] = _aba_log("Criar Patch (" + pacote + ")");
+        _log(m, "[Patch] Destino final: " + dest + "/" + pacote);
+        _atualizar_animacao();
+        oal.back();
+        oal.refresh();
+        tarefas.rodar(m, geode () -> void { _trab_patch(m, exe, base, pasta_c, alvo, dest, pacote, zip, embed); });
+    }
+
+    vein _copiar(origem: obsidian, destino: obsidian) -> void {
+        paths.copia_recursiva_para_pasta(origem, destino)
+    }
+
+    // monta o patch numa pasta e, se pedido, compacta (roda na thread: so tarefas e arquivos)
+    vein _trab_patch(m: stone, exe: obsidian, base: obsidian, pasta_c: obsidian, alvo: obsidian, dest: obsidian, pacote: obsidian, compactar: bool, embed: bool) -> void {
+        tremor {
+            forge staging = dest + "/" + pacote;
+            paths.criar_pasta(staging);
+            if (m == 0) {
+                _patch_renpy(staging, base, pasta_c, m);
+            } else if (m == 1) {
+                _patch_unity(staging, exe, pasta_c, alvo, embed, m);
+            } else if (m == 2) {
+                _patch_godot(staging, exe, base, m);
+            } else {
+                _patch_unreal(staging, exe, pasta_c, alvo, m);
+            }
+            if (compactar) {
+                forge zip_path = dest + "/" + pacote + ".zip"
+                if (!zip.create(zip_path)) { throw "zip falhou: " + zip.last_error }
+                forge arquivos = fs.walk(staging)
+                forge ok_zip = true
+                forge i = 0
+                while (i < ofs_array_len(arquivos)) {
+                    forge arq = ofs_array_get(arquivos, i)
+                    forge rel = ofs_str_substr(arq, ofs_str_len(staging) + 1, ofs_str_len(arq) - ofs_str_len(staging) - 1)
+                    if (!zip.add_file(pacote + "/" + rel, arq)) { ok_zip = false }
+                    i++
+                }
+                forge erro_zip = zip.last_error
+                forge fim_zip = zip.finish()
+                if (!ok_zip || !fim_zip) { paths.remover_arquivo(zip_path); throw "zip falhou: " + erro_zip }
+                paths.remover_pasta(staging)
+            }
+            tarefas.log(m, "[Patch] Patch criado com sucesso.");
+            tarefas.fim(m, "Patch criado!");
+        } catch (e: obsidian) {
+            tarefas.log(m, "[Erro] " + e);
+            tarefas.erro(m, "Falha ao criar patch: " + e);
+        }
+    }
+
+    vein _patch_renpy(staging: obsidian, base: obsidian, pasta_c: obsidian, m: stone) -> void {
+        forge game_dir = base + "/game";
+        if (!paths.pasta_existe(game_dir)) { game_dir = base; }
+        forge lang_id = renpy_extractor.language_identifier(pasta_c);
+        forge tl = game_dir + "/tl/" + lang_id;
+        if (!paths.pasta_existe(tl)) { throw "Pasta de tradução Ren'Py não encontrada: " + tl; }
+        paths.criar_pasta(staging + "/game/tl");
+        _copiar(tl, staging + "/game/tl/");
+        tarefas.log(m, "[Patch] Copiado: game/tl/" + lang_id + "/");
+        forge extras: Array<obsidian> = ["tl/tbx_tags.txt", "tbx_boot.rpy", "99_tbx_language_manager.rpy"];
+        forge i = 0;
+        while (i < ofs_array_len(extras)) {
+            forge rel = ofs_array_get(extras, i);
+            if (fs.exists(game_dir + "/" + rel)) {
+                paths.criar_pasta(staging + "/game/" + _pai_rel(rel));
+                paths.copia_arquivo(game_dir + "/" + rel, staging + "/game/" + rel)
+                tarefas.log(m, "[Patch] Copiado: game/" + rel);
+            }
+            i++;
+        }
+    }
+
+    // pasta relativa de um caminho ("tl/x.txt" -> "tl")
+    vein _pai_rel(rel: obsidian) -> obsidian {
+        forge i = ofs_str_len(rel) - 1;
+        while (i >= 0 && ofs_str_char_at_known(rel, i) != 47) { i--; }
+        if (i <= 0) { return "."; }
+        return ofs_str_substr(rel, 0, i);
+    }
+
+    vein _patch_unity(staging: obsidian, exe: obsidian, pasta_c: obsidian, alvo: obsidian, embed: bool, m: stone) -> void {
+        forge out = unity_extractor.output_folder(exe, pasta_c, alvo);
+        forge achou = false;
+        forge arquivos: Array<obsidian> = ["translated_texts.json", "translation.json"];
+        if (embed) {
+            forge dll = paths.junto("TBX_Injector/bin/Release/netstandard2.0/TBX_Injector.dll");
+            if (!fs.exists(dll)) { throw "DLL do plugin Unity não encontrada: " + dll; }
+            paths.criar_pasta(staging + "/BepInEx/plugins/TBX_Translations");
+            paths.copia_arquivo(dll, staging + "/BepInEx/plugins/TBX_Injector.dll")
+            forge i = 0;
+            while (i < 2) {
+                forge p = out + "/" + ofs_array_get(arquivos, i);
+                if (fs.exists(p)) {
+                    paths.copia_para_pasta(p, staging + "/BepInEx/plugins/TBX_Translations")
+                    achou = true;
+                }
+                i++;
+            }
+            if (!achou) { throw "Tradução Unity não encontrada em " + out; }
+            paths.copia_arquivo(paths.asset_path("NotoSansJP.ttf"), staging + "/BepInEx/plugins/TBX_Injector.ttf")
+            tarefas.log(m, "[Patch] Copiado: BepInEx/plugins/TBX_Injector.dll + TBX_Translations/");
+        } else {
+            forge j = 0;
+            while (j < 2) {
+                forge q = out + "/" + ofs_array_get(arquivos, j);
+                if (fs.exists(q)) {
+                    paths.copia_para_pasta(q, staging)
+                    achou = true;
+                }
+                j++;
+            }
+            if (!achou) { throw "Tradução Unity não encontrada em " + out; }
+        }
+    }
+
+    vein _patch_godot(staging: obsidian, exe: obsidian, base: obsidian, m: stone) -> void {
+        forge stem = _sem_extensao(_nome_arquivo(exe));
+        forge nomes = fs.list(base)
+        forge copiados = 0;
+        forge i = 0;
+        while (i < ofs_array_len(nomes)) {
+            forge nome = ofs_array_get(nomes, i)
+            forge p = base + "/" + nome
+            forge prefixo = stem + "_"
+            if (fs.is_file(p) && ofs_str_len(nome) > ofs_str_len(prefixo) + 4 && ofs_str_substr(nome, 0, ofs_str_len(prefixo)) == prefixo && _termina_ci(nome, ".exe")) {
+                paths.copia_para_pasta(p, staging)
+                copiados++;
+            }
+            i++;
+        }
+        if (copiados == 0) { throw "Nenhum executável patchado do Godot foi encontrado. Rode 'Injetar Tradução' primeiro."; }
+        tarefas.log(m, "[Patch] Copiados " + ofs_stone_to_obsidian(copiados) + " executável(eis) patchados do Godot.");
+    }
+
+    vein _patch_unreal(staging: obsidian, exe: obsidian, pasta_c: obsidian, alvo: obsidian, m: stone) -> void {
+        forge out = unreal_extractor.output_folder(exe, pasta_c, alvo);
+        forge p = out + "/translation.json";
+        if (!fs.exists(p)) { throw "Tradução Unreal Engine não encontrada em " + out; }
+        paths.copia_para_pasta(p, staging)
+        tarefas.log(m, "[Patch] Copiados arquivos da Unreal Engine.");
+    }
+
+    // ---- fontes ----
+    vein abrir_fontes() -> void {
+        fontes_motor = motor;
+        if (fontes_motor == 3) { fontes_motor = 0; }
+        ir_aba(ABA_FONTES);
+    }
+
+    vein fontes_aba(m: stone) -> void {
+        fontes_motor = m;
+        fontes_lista = [];
+        fontes_msg = "";
+        oal.refresh();
+    }
+
+    vein fontes_count() -> stone { return ofs_array_len(fontes_lista); }
+    vein fontes_nome(i: stone) -> obsidian { return ofs_array_get(fontes_lista, i); }
+    vein fontes_sub(i: stone) -> obsidian { return "Toque para substituir · segure para extrair (Unity)"; }
+    vein fontes_msg_tela() -> obsidian {
+        if (ofs_str_len(fontes_msg) == 0) { return "Nenhuma fonte escaneada ainda. Clique no botão acima para listar as fontes embutidas."; }
+        return fontes_msg;
+    }
+
+    vein fontes_escanear() -> void {
+        if (ofs_array_get(rod, 5) != 0) { return; }
+        forge base = caminho();
+        forge m = fontes_motor;
+        if (ofs_str_len(base) == 0) {
+            fontes_msg = "Selecione o jogo na aba Traduzir.";
+            fontes_msg_erro = true;
+            oal.refresh();
+            return;
+        }
+        rod[5] = 1;
+        fontes_lista = [];
+        fontes_msg = "Escaneando fontes (aguarde)...";
+        fontes_msg_erro = false;
+        _atualizar_animacao();
+        oal.refresh();
+        tarefas.rodar(tarefas.MOTOR_GERAL, geode () -> void { _trab_escanear(base, m); });
+    }
+
+    vein _trab_escanear(base: obsidian, m: stone) -> void {
+        tremor {
+            forge lista: Array<obsidian> = [];
+            if (m == 0) { lista = font_injector.scan_renpy_fonts(base); }
+            if (m == 1) { lista = font_injector.scan_unity_fonts(base); }
+            if (m == 2) { lista = font_injector.scan_godot_fonts(base); }
+            forge i = 0;
+            while (i < ofs_array_len(lista)) {
+                tarefas.log(tarefas.MOTOR_GERAL, "@@FONTE " + ofs_array_get(lista, i));
+                i++;
+            }
+            tarefas.fim(5, "Fontes encontradas: " + ofs_stone_to_obsidian(ofs_array_len(lista)));
+        } catch (e: obsidian) {
+            tarefas.erro(5, "Falha ao escanear fontes: " + e);
+        }
+    }
+
+    // substitui a fonte i pela que o usuario escolher
+    vein fontes_substituir(i: stone) -> void {
+        if (ofs_array_get(rod, 5) != 0) { return; }
+        forge alvo = ofs_array_get(fontes_lista, i);
+        forge nova = oal.open_file("Selecione a Nova Fonte", "*.ttf *.otf *.woff *.woff2");
+        if (ofs_str_len(nova) == 0) { return; }
+        forge base = caminho();
+        forge m = fontes_motor;
+        rod[5] = 1;
+        fontes_msg = "Substituindo fonte...";
+        fontes_msg_erro = false;
+        _atualizar_animacao();
+        oal.refresh();
+        tarefas.rodar(5, geode () -> void { _trab_fonte(base, nova, alvo, m); });
+    }
+
+    vein _trab_fonte(base: obsidian, nova: obsidian, alvo: obsidian, m: stone) -> void {
+        tremor {
+            if (m == 0) { font_injector.inject_renpy_individual(base, nova, alvo); }
+            if (m == 1) { font_injector.inject_unity_individual(base, nova, alvo); }
+            if (m == 2) { font_injector.inject_godot_individual(base, nova, alvo); }
+            tarefas.fim(5, "Fonte '" + alvo + "' substituída com sucesso!");
+        } catch (e: obsidian) {
+            tarefas.erro(5, "Erro ao substituir fonte: " + e);
+        }
+    }
+
+    // segurar a fonte: exporta a original (so Unity nesta versao)
+    vein fontes_extrair(i: stone) -> void {
+        if (fontes_motor != 1) {
+            fontes_msg = "Extração da fonte original disponível só para Unity nesta versão.";
+            fontes_msg_erro = true;
+            oal.refresh();
+            return;
+        }
+        forge destino = oal.pick_folder("Selecione a pasta para salvar");
+        if (ofs_str_len(destino) == 0) { return; }
+        if (ofs_array_get(rod, 5) != 0) { return; }
+        forge base = caminho();
+        forge alvo = ofs_array_get(fontes_lista, i);
+        rod[5] = 1;
+        fontes_msg = "Extraindo fonte...";
+        _atualizar_animacao();
+        oal.refresh();
+        tarefas.rodar(5, geode () -> void { _trab_extrair(base, alvo, destino); });
+    }
+
+    vein _trab_extrair(base: obsidian, alvo: obsidian, destino: obsidian) -> void {
+        tremor {
+            forge p = font_injector.export_unity_original_font(base, alvo);
+            paths.copia_para_pasta(p, destino)
+            tarefas.fim(5, "Fonte extraída para: " + destino);
+        } catch (e: obsidian) {
+            tarefas.erro(5, "Erro ao extrair fonte: " + e);
+        }
+    }
+
+    vein fontes_msg_texto() -> obsidian { return fontes_msg; }
+
+    // ---- tags ----
+    vein _arquivo_tags_pers() -> obsidian { return app_config.pasta() + "/tags_personalizadas.txt"; }
+
+    vein _arquivo_tags_jogo() -> obsidian {
+        forge base = _pai(caminho());
+        if (motor == 0) { return base + "/game/tl/tbx_tags.txt"; }
+        if (motor == 1) { return base + "/TBX_Workspace/tbx_tags.txt"; }
+        return base + "/TBX_Workspace_Godot/tbx_tags.txt";
+    }
+
+    vein _carregar_tags_pers() -> void {
+        if (fs.exists(_arquivo_tags_pers())) { tags_pers = fs.read(_arquivo_tags_pers()); }
+    }
+
+    vein abrir_tags() -> void {
+        _carregar_tags_pers();
+        tags_jogo = "";
+        if (ofs_str_len(caminho()) > 0 && fs.exists(_arquivo_tags_jogo())) { tags_jogo = fs.read(_arquivo_tags_jogo()); }
+        tags_aba = 0;
+        oal.go(T_TAGS);
+    }
+
+    vein tags_aba_set(v: stone) -> void {
+        tags_aba = v;
+        oal.refresh();
+    }
+    vein _persistir_tags_pers() -> void {
+        paths.criar_pasta(app_config.pasta());
+        fs.write(_arquivo_tags_pers(), tags_pers);
+    }
+    vein _persistir_tags_jogo() -> void {
+        if (ofs_str_len(caminho()) > 0) {
+            forge arq = _arquivo_tags_jogo();
+            paths.criar_pasta(_pai_rel(arq));
+            fs.write(arq, tags_jogo);
+        }
+    }
+    vein tags_pers_set(t: obsidian) -> void {
+        tags_pers = t;
+        _persistir_tags_pers();
+    }
+    vein tags_jogo_set(t: obsidian) -> void {
+        tags_jogo = t;
+        _persistir_tags_jogo();
+    }
+    vein tags_usa_pers(v: stone) -> void {
+        cfg.usa_tags_personalizadas = v == 1;
+        salvar_config();
+        oal.refresh();
+    }
+    vein tags_usa_jogo(v: stone) -> void {
+        cfg.usa_tags_jogo = v == 1;
+        salvar_config();
+        oal.refresh();
+    }
+    vein tags_usa_pers_on() -> bool { return cfg.usa_tags_personalizadas; }
+    vein tags_usa_jogo_on() -> bool { return cfg.usa_tags_jogo; }
+    vein tags_padrao_texto() -> obsidian {
+        if (motor == 0) { return "[name]\n[player_name]\n{b}\n{/b}\n{i}\n{/i}\n{u}\n{/u}\n{color}\n{/color}\n{w}\n{p}\n{nw}"; }
+        if (motor == 1) { return "<b>\n</b>\n<i>\n</i>\n<u>\n</u>\n<color>\n</color>\n<size>\n</size>"; }
+        if (motor == 2) { return "[b]\n[/b]\n[i]\n[/i]\n[u]\n[/u]\n[color]\n[/color]"; }
+        return "Sem tags padrão para este motor.";
+    }
+
+    // acrescenta os nomes de Character("...") do texto, sem repetir
+    vein _juntar_nomes(atuais: Array<obsidian>, texto: obsidian) -> Array<obsidian> {
+        forge n = ofs_str_len(texto);
+        forge i = 0;
+        while (i + 11 < n) {
+            if (ofs_str_substr(texto, i, 10) == "Character(") {
+                forge j = i + 10;
+                while (j < n && ofs_str_char_at_known(texto, j) == 32) { j++; }
+                if (j < n && (ofs_str_char_at_known(texto, j) == 34 || ofs_str_char_at_known(texto, j) == 39)) {
+                    forge q = ofs_str_char_at_known(texto, j);
+                    forge fim = j + 1;
+                    while (fim < n && ofs_str_char_at_known(texto, fim) != q && ofs_str_char_at_known(texto, fim) != 10) { fim++; }
+                    if (fim < n && fim > j + 1 && ofs_str_char_at_known(texto, fim) == q) {
+                        forge nome = ofs_str_substr(texto, j + 1, fim - j - 1);
+                        forge existe = false;
+                        forge k = 0;
+                        while (k < ofs_array_len(atuais)) {
+                            if (ofs_array_get(atuais, k) == nome) { existe = true; }
+                            k++;
+                        }
+                        if (!existe) { ofs_array_push(atuais, nome); }
+                    }
+                }
+            }
+            i++;
+        }
+        return atuais;
+    }
+
+    // Character("Nome") nos .rpy do jogo -> lista de tags (uma por linha)
+    vein escanear_personagens() -> void {
+        forge base = caminho();
+        if (ofs_str_len(base) == 0) { return; }
+        forge dir = _pai(base);
+        if (motor == 0) { dir = dir + "/game"; }
+        forge todos = fs.walk(dir)
+        forge arquivos: Array<obsidian> = []
+        forge k0 = 0
+        while (k0 < ofs_array_len(todos)) {
+            forge p0 = ofs_array_get(todos, k0)
+            if (editor_ui._termina(p0, ".rpy")) { ofs_array_push(arquivos, p0) }
+            k0++
+        }
+        forge atuais = editor_ui._linhas(tags_jogo);
+        forge i = 0;
+        while (i < ofs_array_len(arquivos)) {
+            forge p = ofs_array_get(arquivos, i)
+            if (ofs_str_len(p) > 0 && fs.exists(p)) { atuais = _juntar_nomes(atuais, fs.read(p)); }
+            i++;
+        }
+        forge saida = "";
+        forge k = 0;
+        while (k < ofs_array_len(atuais)) {
+            forge linha = editor_ui._trim(ofs_array_get(atuais, k));
+            if (ofs_str_len(linha) > 0) { saida = saida + linha + "\n"; }
+            k++;
+        }
+        tags_jogo = saida;
+        _persistir_tags_jogo();
+        oal.refresh();
+    }
+
+    vein importar_tags() -> void {
+        forge p = oal.open_file("Importar nomes e tags", "*.txt");
+        if (ofs_str_len(p) > 0 && fs.exists(p)) {
+            tags_jogo = fs.read(p);
+            _persistir_tags_jogo();
+        }
+        oal.refresh();
+    }
+
+    vein exportar_tags() -> void {
+        forge p = oal.save_file("Exportar nomes e tags", "tbx_tags.txt");
+        if (ofs_str_len(p) > 0) { fs.write(p, tags_jogo); }
+    }
+
+    vein fechar_tags() -> void {
+        _persistir_tags_pers();
+        _persistir_tags_jogo();
+        salvar_config();
+        oal.back();
+        oal.refresh();
+    }
+
+    // ---- configuracoes extras (motores) ----
+    vein abrir_motores() -> void {
+        motores_aba = motor;
+        if (motores_aba == 3) { motores_aba = 0; }
+        oal.go(T_MOTORES);
+    }
+
+    vein motores_aba_set(v: stone) -> void {
+        motores_aba = v;
+        oal.refresh();
+    }
+
+    // textos dos botoes (i) das configuracoes (mesmos textos do modals.rs)
+    vein info(n: stone) -> void {
+        if (n == 0) {
+            info_titulo = "Manter Estrutura";
+            info_texto = "Quando ativado, o tradutor recriará a estrutura original de pastas e arquivos (ex: script.rpy, screens.rpy) dentro da pasta 'tl'. Se desativado, o Ren'Py agrupará tudo em menos arquivos.";
+        } else if (n == 1) {
+            info_titulo = "Traduzir Nomes";
+            info_texto = "Permite que os nomes dos personagens, definidos no Character(), sejam enviados para tradução (ex: 'Woodman' vira 'Lenhador'). Se desmarcado, os nomes serão sempre mantidos no original.";
+        } else if (n == 2) {
+            info_titulo = "Tradução Pivô";
+            info_texto = "A tradução pivô faz com que o texto seja primeiro traduzido para Inglês, e depois do Inglês para o idioma final. Isso geralmente resulta em traduções de melhor qualidade para idiomas difíceis (como Japonês ou Coreano).";
+        } else if (n == 3) {
+            info_titulo = "BepInEx 6";
+            info_texto = "Recomendado apenas para Unity 2022+ ou quando o hook nativo do BepInEx 5 falha no Windows/Linux. Os arquivos do BepInEx 6 devem estar na pasta 'third_party' do diretório do tradutor.";
+        } else if (n == 4) {
+            info_titulo = "Substituir Todas as Fontes";
+            info_texto = "Se ativado, a fonte universal irá sobrescrever completamente todas as fontes do jogo. Se desativado (Padrão), a fonte universal funcionará apenas como um fallback para fornecer os acentos que faltam, preservando o estilo original do jogo.";
+        } else if (n == 5) {
+            info_titulo = "Injeção Dinâmica";
+            info_texto = "Recomendado. Usa BepInEx para traduzir o jogo em tempo real na memória. Mais seguro.";
+        } else {
+            info_titulo = "Injeção Estática";
+            info_texto = "Usa UnityPy para modificar os arquivos originais do jogo. Útil quando o BepInEx não funciona.";
+        }
+        oal.go(T_INFO);
+    }
+
+    vein info_titulo_atual() -> obsidian { return info_titulo; }
+    vein info_texto_atual() -> obsidian { return info_texto; }
+
+    vein set_manter(v: stone) -> void {
+        cfg.manter_estrutura_original = v == 1;
+        oal.refresh();
+    }
+    vein set_preservar(v: stone) -> void {
+        cfg.preservar_nomes_renpy = v == 1;
+        oal.refresh();
+    }
+    vein set_nomes(v: stone) -> void {
+        cfg.traduzir_nomes_personagens_renpy = v == 1;
+        oal.refresh();
+    }
+    vein set_pivo(v: stone) -> void {
+        cfg.usar_traducao_pivo = v == 1;
+        oal.refresh();
+    }
+    vein set_bep6(v: stone) -> void {
+        cfg.usar_bepinex_6 = v == 1;
+        oal.refresh();
+    }
+    vein set_fontes_unity(v: stone) -> void {
+        cfg.substituir_todas_fontes_unity = v == 1;
+        oal.refresh();
+    }
+    vein set_multi(v: stone) -> void {
+        cfg.usar_multi_trad = v == 1;
+        oal.refresh();
+    }
+    vein set_sons(v: stone) -> void {
+        cfg.efeitos_sonoros = v == 1;
+        oal.refresh();
+    }
+
+    vein manter_on() -> bool { return cfg.manter_estrutura_original; }
+    vein preservar_on() -> bool { return cfg.preservar_nomes_renpy; }
+    vein nomes_on() -> bool { return cfg.traduzir_nomes_personagens_renpy; }
+    vein pivo_on() -> bool { return cfg.usar_traducao_pivo; }
+    vein bep6_on() -> bool { return cfg.usar_bepinex_6; }
+    vein fontes_unity_on() -> bool { return cfg.substituir_todas_fontes_unity; }
+    vein multi_on() -> bool { return cfg.usar_multi_trad; }
+    vein sons_on() -> bool { return cfg.efeitos_sonoros; }
+    vein threads_texto() -> obsidian { return ofs_stone_to_obsidian(cfg.threads_ativas); }
+    vein definir_threads(t: obsidian) -> void {
+        forge n = ofs_obsidian_to_stone(t);
+        if (n < 1) { n = 1; }
+        if (n > 4) { n = 4; }
+        cfg.threads_ativas = n;
+    }
+
+    // ---- temas ----
+    vein abrir_temas() -> void { oal.go(T_TEMAS); }
+    vein temas_count() -> stone { return themes.total(); }
+    vein temas_nome(i: stone) -> obsidian { return themes.nome(i); }
+    vein temas_sub(i: stone) -> obsidian {
+        if (themes.id(i) == cfg.theme_id) { return "Ativo"; }
+        return "Aplicar";
+    }
+    vein temas_preview(i: stone) -> obsidian {
+        return paths.asset_path("theme_previews/" + themes.id(i) + ".png");
+    }
+    vein aplicar_tema(i: stone) -> void {
+        cfg.theme_id = themes.id(i);
+        themes.aplicar(i);
+        salvar_config();
+        oal.refresh();
+    }
+    vein tema_atual_nome() -> obsidian { return themes.nome(themes.indice(cfg.theme_id)); }
+
+    // ---- salvar ----
+    vein salvar_config() -> void {
+        cfg.modo_jogo = _modo_do_motor(motor);
+        if (!app_config.salvar(cfg)) {
+            _alerta(true, "Configurações", "Não foi possível gravar o arquivo de configuração.");
+        }
+    }
+
+    vein salvar_config_com_aviso() -> void {
+        salvar_config();
+        _alerta(false, "Configurações", "Configurações salvas com sucesso em " + app_config.arquivo() + "!");
+    }
+
+    // ---- editor ----
+    vein abrir_editor() -> void {
+        if (ofs_str_len(caminho()) == 0) {
+            _alerta(true, "Atenção", "Selecione a pasta do jogo");
+            return;
+        }
+        editor_ui.carregar(_pai(caminho()), cfg.pasta_traducao, motor);
+        ir_aba(ABA_EDITOR);
+    }
+
+    vein editor_status() -> obsidian { return editor_ui.mensagem; }
+    vein editor_titulo_arquivo() -> obsidian {
+        if (editor_ui.tem_arquivo()) { return ofs_array_get(editor_ui.arq_nome, editor_ui.sel); }
+        return "Nenhum arquivo selecionado";
+    }
+
+    vein salvar_editor() -> void {
+        if (editor_ui.tem_arquivo()) {
+            editor_ui.salvar_atual();
+        } else {
+            paths.criar_pasta(_pai(caminho()) + "/TBX_Workspace");
+            fs.write(_arquivo_tags_jogo(), tags_jogo);
+            editor_ui.mensagem = "Nomes/Tags salvas com sucesso!";
+            editor_ui.mensagem_erro = false;
+        }
+        oal.refresh();
+    }
+
+    vein editor_tags() -> void {
+        editor_ui.ir_tags();
+        oal.refresh();
+    }
+
+    vein editor_arquivo(i: stone) -> void {
+        editor_ui.selecionar_arquivo(i);
+        oal.refresh();
+    }
+
+    vein editor_buscar(t: obsidian) -> void { editor_ui.buscar(t); }
+    // botao Copiar do cartao: o texto original vai para a area de transferencia
+    vein editor_copiar(i: stone) -> void {
+        oal.clipboard_set(editor_ui.linhas_original(i));
+    }
+    vein editor_busca_texto() -> obsidian { return editor_ui.busca; }
+    vein editor_sem_arquivos() -> bool { return !editor_ui.tem_arquivos(); }
+    vein editor_em_tags() -> bool { return !editor_ui.tem_arquivo(); }
+    vein editor_tem_status() -> bool { return ofs_str_len(editor_ui.mensagem) > 0; }
+    // vermelho no erro, verde no sucesso (como o Rust)
+    vein editor_status_cor() -> stone {
+        if (editor_ui.mensagem_erro) { return 15961000; }
+        return 10937249;
+    }
+    vein editor_tags_texto() -> obsidian { return tags_jogo; }
+    vein editor_definir_tags(t: obsidian) -> void { tags_jogo = t; }
+
+    // ---- atualizacoes ----
+    vein ir_atualizacoes() -> void {
+        upd_nao_lida = false;
+        ir_aba(ABA_ATUALIZACOES);
+    }
+
+    vein checar_atualizacoes(silencioso: bool) -> void {
+        if (upd_checando) { return; }
+        upd_checando = true;
+        upd_silencioso = silencioso;
+        if (!silencioso) { upd_status = "Buscando atualizações..."; }
+        _atualizar_animacao();
+        tarefas.rodar(tarefas.MOTOR_GERAL, geode () -> void { updater.buscar(); });
+    }
+
+    vein checar_agora() -> void {
+        checar_atualizacoes(false);
+        oal.refresh();
+    }
+
+    vein _achou_atualizacao(texto: obsidian) -> void {
+        upd_checando = false;
+        forge l = updater.interpretar(texto);
+        if (!l.valido) {
+            upd_status = "Resposta de atualização inválida";
+            return;
+        }
+        upd_tag = l.tag;
+        upd_nome = l.nome;
+        upd_url = l.url;
+        upd_corpo = l.corpo;
+        upd_tem = updater.e_mais_nova(l.tag);
+        if (upd_tem) {
+            upd_status = "Nova versão disponível: " + l.nome;
+        } else {
+            upd_status = "Você já tem a versão mais recente (" + updater.versao_atual() + ")";
+        }
+        if (l.tag == updater.versao_atual() && ofs_str_len(l.corpo) > 0) { changelog = l.corpo; }
+    }
+
+    // a instalacao automatica ainda nao foi portada: mostra o aviso e o link da release
+    vein baixar_atualizacao() -> void {
+        upd_status = "A instalação automática ainda não foi portada; abra a página da release.";
+        oal.refresh();
+    }
+
+    vein abrir_release() -> void {
+        forge u = upd_url;
+        if (ofs_str_len(u) == 0) { u = updater.PAGINA; }
+        desktop.open_url(u);
+    }
+
+    vein upd_status_texto() -> obsidian { return upd_status; }
+    vein upd_tem_status() -> bool { return ofs_str_len(upd_status) > 0; }
+    vein upd_versao_texto() -> obsidian { return "Versão atual: " + updater.versao_atual(); }
+    vein upd_nome_texto() -> obsidian { return upd_nome; }
+    vein upd_corpo_texto() -> obsidian {
+        if (ofs_str_len(upd_corpo) == 0) { return "Sem notas de versão."; }
+        return upd_corpo;
+    }
+    vein upd_tem_nova() -> bool { return upd_tem; }
+    vein upd_checando_on() -> bool { return upd_checando; }
+
+    vein sobre() -> void {
+        _alerta(false, "Sobre", "TBX Translator v" + updater.versao_atual() + " | by samwns (porte para OFS)");
+    }
+
+    // ---- changelog (mostrado uma vez por versao) ----
+    vein changelog_texto() -> obsidian {
+        if (ofs_str_len(changelog) > 0) { return changelog; }
+        return "";
+    }
+
+    vein fechar_changelog() -> void {
+        cfg.ultima_versao_exibida = updater.versao_atual();
+        salvar_config();
+        ver_changelog = false;
+        oal.back();
+    }
+
+    vein _ler_changelog() -> void {
+        forge p = paths.junto("docs/releases/UPDATE_SUMMARY.md");
+        if (!fs.exists(p)) { p = "../docs/releases/UPDATE_SUMMARY.md"; }
+        if (fs.exists(p)) { changelog = fs.read(p); }
+    }
+
+    // ---- inicio e quadro ----
+    // on start: tarefas, idioma, tema, deteccao, changelog e checagem de atualizacao
+    vein iniciar_app() -> void {
+        paths.preparar_ambiente();
+        tarefas.preparar();
+        app_config.carregar_em(cfg);
+        i18n.definir(cfg.ui_language);
+        themes.aplicar(themes.indice(cfg.theme_id));
+        motor = _motor_do_modo(cfg.modo_jogo);
+        _carregar_tags_pers();
+        ofs_array_push(logs_titulo, "Geral");
+        forge linhas: Array<obsidian> = [];
+        ofs_array_push(logs, linhas);
+        log_ativo = 0;
+        _log_geral("[Sistema] TBX Translator iniciado com sucesso.");
+        _detectar();
+        _ler_changelog();
+        if (cfg.ultima_versao_exibida != updater.versao_atual() && ofs_str_len(changelog) > 0) {
+            ver_changelog = true;
+            oal.go(T_CHANGELOG);
+        }
+        if (env.get("TBX_SEM_ATUALIZACAO") != "1") { checar_atualizacoes(true); }
+        // ganchos de teste (capturas): TBX_ABA escolhe a aba; TBX_TELA abre uma tela
+        forge ab = env.get("TBX_ABA");
+        if (ofs_str_len(ab) > 0) { aba = ofs_obsidian_to_stone(ab); }
+        // TBX_ABA=4 abre o editor como o botao (carrega os arquivos); TBX_ED_ARQ=n escolhe o arquivo
+        if (aba == ABA_EDITOR && ofs_str_len(caminho()) > 0) {
+            editor_ui.carregar(_pai(caminho()), cfg.pasta_traducao, motor);
+            forge ea = env.get("TBX_ED_ARQ");
+            if (ofs_str_len(ea) > 0) { editor_ui.selecionar_arquivo(ofs_obsidian_to_stone(ea)); }
+        }
+        // TBX_PROG=feito/total: progresso falso do motor atual (captura da barra)
+        forge tp = env.get("TBX_PROG");
+        if (ofs_str_len(tp) > 0) {
+            forge bar = -1;
+            forge ci = 0;
+            while (ci < ofs_str_len(tp)) {
+                if (bar < 0 && ofs_str_char_at(tp, ci) == 47) { bar = ci; }
+                ci++;
+            }
+            if (bar > 0) {
+                ofs_array_set(feito, motor, ofs_obsidian_to_stone(ofs_str_substr(tp, 0, bar)));
+                ofs_array_set(total, motor, ofs_obsidian_to_stone(ofs_str_substr(tp, bar + 1, ofs_str_len(tp) - bar - 1)));
+            }
+        }
+        forge tl = env.get("TBX_TELA");
+        if (ofs_str_len(tl) > 0) {
+            if (tl == "13") { abrir_editor(); }
+            else if (tl == "2") { abrir_motores(); }
+            else if (tl == "3") { _alerta(false, "Tradução concluída", "Os arquivos foram processados com sucesso."); }
+            else if (tl == "7") { abrir_tags(); }
+            else if (tl == "8") { info(0); }
+            else if (tl == "11") { abrir_escolha(0); }
+            else { oal.go(ofs_obsidian_to_stone(tl)); }
+        }
+        _atualizar_animacao();
+    }
+
+    // drena as mensagens das tarefas; true se chegou alguma
+    vein _drenar() -> bool {
+        forge mudou = false;
+        forge processadas = 0;
+        while (processadas < 64 && tarefas.proxima()) {
+            processadas++;
+            mudou = true;
+            forge m = tarefas.m_motor;
+            forge ix = _ix(m);
+            forge t = tarefas.m_tipo;
+            forge txt = tarefas.m_texto;
+            if (t == tarefas.LOG) {
+                if (ofs_str_len(txt) > 8 && ofs_str_substr(txt, 0, 8) == "@@FONTE ") {
+                    ofs_array_push(fontes_lista, ofs_str_substr(txt, 8, ofs_str_len(txt) - 8));
+                } else {
+                    _log(m, txt);
+                }
+            } else if (t == tarefas.PROGRESSO) {
+                if (ix < 4) {
+                    feito[ix] = tarefas.m_a;
+                    total[ix] = tarefas.m_b;
+                }
+            } else if (t == tarefas.FIM) {
+                if (ix != 4) {
+                    rod[ix] = 0;
+                    feito[ix] = 0;
+                    total[ix] = 0;
+                    if (ix == 5) {
+                        fontes_msg = txt;
+                        fontes_msg_erro = false;
+                    } else {
+                        _log(m, "[Concluído] " + txt);
+                        _som(sound.SUCESSO);
+                        _alerta(false, "Sucesso", txt);
+                    }
+                }
+            } else if (t == tarefas.ERRO) {
+                if (ix != 4) {
+                    rod[ix] = 0;
+                    feito[ix] = 0;
+                    total[ix] = 0;
+                    if (ix == 5) {
+                        fontes_msg = txt;
+                        fontes_msg_erro = true;
+                    } else {
+                        _log(m, "[Erro] " + txt);
+                        _som(sound.ERRO);
+                        _alerta(true, "Erro", txt);
+                    }
+                }
+            } else if (t == tarefas.CANCELADO) {
+                if (ix != 4) {
+                    rod[ix] = 0;
+                    feito[ix] = 0;
+                    total[ix] = 0;
+                    _log(m, "[Aviso] Processo cancelado pelo usuário.");
+                    _som(sound.CANCELA);
+                }
+            } else if (t == tarefas.IDIOMA_DIFERENTE) {
+                forge nome = api.get_lang_name(txt);
+                if (nome != cfg.idioma_origem && nome != "Detectar Automaticamente") {
+                    cfg.idioma_origem = nome;
+                    _alerta(false, "Idioma Detectado Automaticamente", "O idioma original do jogo foi detectado como " + nome + ". A seleção foi alterada automaticamente para garantir a melhor tradução.");
+                }
+            } else if (t == tarefas.ATUALIZACAO_ACHADA) {
+                _achou_atualizacao(txt);
+            } else if (t == tarefas.ATUALIZACAO_ERRO) {
+                upd_checando = false;
+                if (!upd_silencioso) {
+                    upd_status = txt;
+                    _alerta(true, "Atualização", txt);
+                }
+                upd_silencioso = false;
+            } else if (t == tarefas.ATUALIZACAO_STATUS || t == tarefas.ATUALIZACAO_PROGRESSO) {
+                upd_status = txt;
+            }
+        }
+        fila_em_lote = processadas == 64;
+        return mudou;
+    }
+
+    // ON_FRAME: drena as mensagens das tarefas e mantem a animacao enquanto houver trabalho
+    vein quadro() -> void {
+        forge mudou = _drenar();
+        if (mudou) { oal.refresh(); }
+        sound.quadro();
+        _atualizar_animacao();
+    }
+
+    // troca de aba do topo
+    vein ir_aba(n: stone) -> void {
+        aba = n;
+        oal.refresh();
+    }
+
+    // ---- textos de rotulo (botoes, abas, labels) ----
+    // ---- estados para as abas e os seletores (selected= aceita uma chamada) ----
+    vein aba_eh(n: stone) -> bool { return aba == n; }
+    vein motores_eh(n: stone) -> bool { return motores_aba == n; }
+    vein tags_eh(n: stone) -> bool { return tags_aba == n; }
+    vein fontes_eh(n: stone) -> bool { return fontes_motor == n; }
+    vein inj_eh(n: stone) -> bool {
+        if (n == 0) { return inj_dinamica; }
+        return !inj_dinamica;
+    }
+    vein zip_eh(n: stone) -> bool { return patch_zip_indice() == n; }
+    vein embed_eh(n: stone) -> bool { return patch_embed_indice() == n; }
+    vein auto_off() -> bool { return !auto_detectar; }
+    vein nao_renpy() -> bool { return motor != 0; }
+
+    vein rot_tab_traduzir() -> obsidian { return i18n.tx("aba_traduzir", "Traduzir"); }
+    vein rot_tab_logs() -> obsidian { return i18n.tx("aba_logs", "Logs"); }
+    vein rot_tab_tools() -> obsidian { return i18n.tx("aba_tools", "Ferramentas"); }
+    vein rot_tab_config() -> obsidian { return i18n.tx("aba_config", "Configurações"); }
+    vein rot_injetar() -> obsidian { return "Injetar tradução"; }
+    vein rot_iniciar() -> obsidian {
+        if (motor == 0) { return "Iniciar tradução Ren'Py"; }
+        if (motor == 1) { return "Iniciar tradução Unity"; }
+        if (motor == 2) { return "Iniciar tradução Godot"; }
+        return "Extrair Textos (Unreal)";
+    }
+    vein rot_origem() -> obsidian { return "Origem: " + cfg.idioma_origem; }
+    vein rot_alvo() -> obsidian { return "Destino: " + cfg.idioma_alvo; }
+    vein rot_idioma_app() -> obsidian { return "Idioma do app: " + cfg.ui_language; }
+    vein rot_motor_api() -> obsidian { return "Motor de tradução: " + cfg.motor_api; }
+    vein rot_tema() -> obsidian { return "Mudar tema (" + tema_atual_nome() + ")"; }
+    vein rot_estrategia_godot() -> obsidian { return "Estratégia: " + estrategia_godot(); }
+    vein rot_slot_godot() -> obsidian { return "Slot do jogo: " + cfg.godot_force_locale; }
+    vein rot_estrategia_unreal() -> obsidian { return "Estratégia: " + estrategia_unreal(); }
+    vein rot_pasta_trad() -> obsidian { return "Pasta de tradução (" + renpy_extractor.language_identifier(cfg.pasta_traducao) + ")"; }
+    vein rot_motor_nome() -> obsidian { return nome_motor(motor); }
+    vein rot_patch_destino() -> obsidian { return "Salvar em: " + patch_destino; }
+    vein rot_threads() -> obsidian { return "Threads: " + ofs_stone_to_obsidian(cfg.threads_ativas); }
+    vein rot_log_aba() -> obsidian { return nome_aba_log(); }
+    vein motor_eh_renpy() -> bool { return motor == 0; }
+    vein motor_eh_unity() -> bool { return motor == 1; }
+    vein motor_eh_godot() -> bool { return motor == 2; }
+    vein motor_eh_unreal() -> bool { return motor == 3; }
+    vein tem_injecao() -> bool { return motor != 0; }
+    vein tem_traducao_hoje() -> bool { return tem_traducao(); }
+
+    // ---- textos para as telas (editor, tags, patch, sobrescrever) ----
+    vein editor_status_texto() -> obsidian { return editor_ui.mensagem; }
+    vein tags_pers_texto() -> obsidian { return tags_pers; }
+    vein tags_jogo_texto() -> obsidian { return tags_jogo; }
+    vein patch_destino_texto() -> obsidian { return patch_destino; }
+    vein sobrescrever_texto() -> obsidian { return "A pasta de tradução para este jogo já contém arquivos extraídos."; }
+
+    vein sair() -> void { oal.quit(); }
+
+    // ================= interface no desenho do Rust (src/ui) =================
+    // abas da janela principal (AppTab): 0 Traduzir, 1 Logs, 2 Ferramentas, 3 Configuracoes,
+    // 4 Editor, 5 Injetor de fontes, 6 Central de atualizacoes
+    forge ABA_EDITOR: stone = 4;
+    forge ABA_FONTES: stone = 5;
+    forge ABA_ATUALIZACOES: stone = 6;
+    forge upd_nao_lida: bool = false;     // bolinha vermelha no botao de atualizacao
+
+    vein janela_max() -> bool { return oal.window_maximized(); }
+    vein versao_rotulo() -> obsidian { return "v" + updater.versao_atual() + " | by samwns"; }
+    vein versao_atual() -> obsidian { return updater.versao_atual(); }
+    vein upd_nao_lida_on() -> bool { return upd_nao_lida; }
+    vein upd_tem_release() -> bool { return ofs_str_len(upd_nome) > 0; }
+    vein upd_tag_texto() -> obsidian { return upd_tag; }
+    vein upd_sem_corpo() -> bool { return ofs_str_len(upd_corpo) == 0; }
+    vein alguma_rodando() -> bool { return rod[0] != 0 || rod[1] != 0 || rod[2] != 0 || rod[3] != 0; }
+    vein pode_atualizar() -> bool { return upd_tem && !alguma_rodando(); }
+
+    // jogo selecionado: status da deteccao
+    vein tem_status() -> bool { return ofs_str_len(status) > 0; }
+    vein detectado() -> bool { return ofs_str_contains(_minusculas(status), "detectado"); }
+    vein _minusculas(t: obsidian) -> obsidian { return utf8.lower(t); }
+    vein rot_jogo_sel() -> obsidian { return "Jogo Selecionado (" + nome_motor(motor) + ")"; }
+    vein rot_pasta_exemplo() -> obsidian {
+        forge ex = renpy_extractor.language_identifier(cfg.idioma_alvo);
+        forge t = L("pasta_trad");
+        t = _troca_tudo(t, "portuguese", ex);
+        return _troca_tudo(t, "Portuguese", ex);
+    }
+    vein _troca_tudo(t: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        forge r = "";
+        forge i = 0;
+        forge n = ofs_str_len(de);
+        while (i < ofs_str_len(t)) {
+            if (i + n <= ofs_str_len(t) && ofs_str_substr(t, i, n) == de) {
+                r = r + para;
+                i = i + n;
+            } else {
+                r = r + ofs_str_substr(t, i, 1);
+                i++;
+            }
+        }
+        return r;
+    }
+    vein rot_tema_botao() -> obsidian { return "Mudar Tema (" + tema_atual_nome() + ")"; }
+    vein motor_deepl() -> bool { return ofs_str_contains(_minusculas(cfg.motor_api), "deepl"); }
+
+    // abas de sessao de log (pilulas da aba Logs)
+    vein logabas_count() -> stone { return ofs_array_len(logs_titulo); }
+    vein logabas_nome(i: stone) -> obsidian { return ofs_array_get(logs_titulo, i); }
+    vein logabas_ativa(i: stone) -> bool { return i == log_ativo; }
+    vein logabas_fechavel(i: stone) -> bool { return i > 0; }
+    vein ir_log(i: stone) -> void {
+        log_ativo = i;
+        oal.refresh();
+    }
+    vein fechar_log(i: stone) -> void {
+        log_ativo = i;
+        fechar_aba_log();
+        oal.refresh();
+    }
+    vein log_vazio() -> bool { return log_vis_count() == 0; }
+    // mini log da tela principal: sempre verde, como o Rust (translate.rs)
+    vein resumo_cor(i: stone) -> stone { return 0xA6E3A1; }
+    // cor da linha do console (como o Rust): erro vermelho, aviso amarelo, concluido verde
+    vein log_vis_cor(i: stone) -> stone {
+        forge l: obsidian = log_vis_texto(i);
+        if (ofs_str_contains(l, "[Erro") || ofs_str_contains(l, "Falha")) { return 0xF38BA8; }
+        if (ofs_str_contains(l, "[Aviso")) { return 0xF9E2AF; }
+        if (ofs_str_contains(l, "[Concluído") || ofs_str_contains(l, "[Sistema]")) { return 0xA6E3A1; }
+        return 0xCDD6F4;
+    }
+
+    // Godot: estrategia e slot em lista suspensa
+    vein estr_godot_count() -> stone { return 3; }
+    vein estr_godot_nome(i: stone) -> obsidian {
+        if (i == 1) { return "Forçar idioma nativo"; }
+        if (i == 2) { return "Patch direto de arquivos"; }
+        return "Automático (recomendado)";
+    }
+    vein estr_godot_idx() -> stone {
+        if (cfg.godot_injection_mode == "force_slot") { return 1; }
+        if (cfg.godot_injection_mode == "direct_patch") { return 2; }
+        return 0;
+    }
+    vein set_estr_godot(i: stone) -> void {
+        cfg.godot_injection_mode = "auto";
+        if (i == 1) { cfg.godot_injection_mode = "force_slot"; }
+        if (i == 2) { cfg.godot_injection_mode = "direct_patch"; }
+        app_config.salvar(cfg);
+        oal.refresh();
+    }
+    forge _slots_cache: Array<obsidian> = [];
+    forge _slots_de: obsidian = "-";
+    vein _slots() -> Array<obsidian> {
+        if (_slots_de != caminho()) {
+            _slots_de = caminho();
+            _slots_cache = _locales_godot();
+        }
+        return _slots_cache;
+    }
+    vein tem_slots() -> bool { return ofs_array_len(_slots()) > 0; }
+    vein slots_count() -> stone { return ofs_array_len(_slots()); }
+    vein slots_nome(i: stone) -> obsidian { return ofs_array_get(_slots(), i); }
+    vein slots_idx() -> stone {
+        forge l = _slots();
+        forge i = 0;
+        while (i < ofs_array_len(l)) {
+            if (ofs_array_get(l, i) == cfg.godot_force_locale) { return i; }
+            i++;
+        }
+        return -1;
+    }
+    vein set_slot(i: stone) -> void {
+        cfg.godot_force_locale = ofs_array_get(_slots(), i);
+        app_config.salvar(cfg);
+        oal.refresh();
+    }
+    vein rot_slots_nativos() -> obsidian {
+        forge l = _slots();
+        forge t = "";
+        forge i = 0;
+        while (i < ofs_array_len(l)) {
+            if (i > 0) { t = t + ", "; }
+            t = t + ofs_array_get(l, i);
+            i++;
+        }
+        return "Idiomas nativos detectados: " + t + ". A extração usa apenas o Idioma original; o slot acima define onde instalar o PT-BR.";
+    }
+
+    // Unreal: estrategia em lista suspensa
+    vein estr_unreal_count() -> stone { return 2; }
+    vein estr_unreal_nome(i: stone) -> obsidian {
+        if (i == 1) { return "Tradução Dinâmica (UE4SS)"; }
+        return "Criar Patch Estático (.pak/.locres) (Recomendado)";
+    }
+    vein estr_unreal_idx() -> stone {
+        if (cfg.unreal_injection_mode == "dynamic") { return 1; }
+        return 0;
+    }
+    vein set_estr_unreal(i: stone) -> void {
+        cfg.unreal_injection_mode = "static";
+        if (i == 1) { cfg.unreal_injection_mode = "dynamic"; }
+        app_config.salvar(cfg);
+        oal.refresh();
+    }
+}

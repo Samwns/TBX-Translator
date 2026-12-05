@@ -1,0 +1,171 @@
+// TBX Translator (OFS) - caminhos do aplicativo e ambiente dos processos filhos.
+// Porte de src/paths.rs.
+//
+// Contrato com o modulo `process` da stdlib:
+//   paths.hidden_command(prog)  -> devolve o nome do programa (obsidian) que
+//                                  vai para process.run/spawn. No Linux nao ha
+//                                  janela de console; no Windows o `process`
+//                                  da stdlib ja cria o processo sem janela.
+//   paths.preparar_ambiente()   -> chamar uma vez no inicio. No AppImage remove
+//                                  LD_LIBRARY_PATH, GTK_PATH e QT_PLUGIN_PATH do
+//                                  ambiente do app (equivale ao env_remove do Rust,
+//                                  que era por filho: aqui vale para o processo todo).
+//
+attach {process}
+attach {fs}
+
+namespace paths {
+    // remove quebras de linha e espacos das pontas
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s);
+        forge a = 0;
+        while (a < n && (ofs_str_char_at_known(s, a) == 10 || ofs_str_char_at_known(s, a) == 13 || ofs_str_char_at_known(s, a) == 32)) { a++; }
+        forge b = n;
+        while (b > a && (ofs_str_char_at_known(s, b - 1) == 10 || ofs_str_char_at_known(s, b - 1) == 13 || ofs_str_char_at_known(s, b - 1) == 32)) { b--; }
+        return ofs_str_substr(s, a, b - a);
+    }
+
+    // Raiz do aplicativo: TBX_RAIZ, ou o diretorio atual.
+    vein app_root() -> obsidian {
+        forge r = env.get("TBX_RAIZ");
+        if (ofs_str_len(r) > 0) { return r; }
+        forge p = fs.cwd();
+        if (ofs_str_len(p) == 0) { return "."; }
+        return p;
+    }
+
+    // Caminho de um arquivo da pasta assets/ da raiz.
+    vein asset_path(nome: obsidian) -> obsidian {
+        return app_root() + "/assets/" + nome;
+    }
+
+    // Caminho de um arquivo qualquer dentro da raiz.
+    vein junto(caminho: obsidian) -> obsidian {
+        return app_root() + "/" + caminho;
+    }
+
+    // Equivalente a hidden_command do Rust: devolve o programa a executar.
+    vein hidden_command(prog: obsidian) -> obsidian {
+        return prog;
+    }
+
+    // Remove as variaveis que o AppImage injeta (ver cabecalho).
+    vein preparar_ambiente() -> void {
+        if (ofs_str_len(env.get("APPIMAGE")) > 0 || ofs_str_len(env.get("APPDIR")) > 0) {
+            env.unset("LD_LIBRARY_PATH");
+            env.unset("GTK_PATH");
+            env.unset("QT_PLUGIN_PATH");
+        }
+    }
+
+    // Pasta existe?
+    vein pasta_existe(caminho: obsidian) -> bool {
+        return fs.is_dir(caminho);
+    }
+
+    // Cria a pasta e as intermediarias (mkdir -p). true se ficou criada.
+    vein criar_pasta(caminho: obsidian) -> bool {
+        return fs.mkdir_all(caminho);
+    }
+
+    // Arquivo comum? (test -f)
+    vein eh_arquivo(caminho: obsidian) -> bool {
+        return fs.is_file(caminho)
+    }
+
+    // Existe (arquivo ou pasta)? (test -e)
+    vein existe(caminho: obsidian) -> bool {
+        return fs.exists(caminho)
+    }
+
+    // Remove a pasta com tudo dentro (rm -rf). Sem erro se nao existir.
+    vein remover_pasta(caminho: obsidian) -> void {
+        fs.remove_all(caminho)
+    }
+
+    // Remove um arquivo (rm -f). Sem erro se nao existir.
+    vein remover_arquivo(caminho: obsidian) -> void {
+        fs.remove(caminho)
+    }
+
+    // Nomes dentro de uma pasta, sem . e .. Vazio se falhar.
+    vein listar(pasta: obsidian) -> Array<obsidian> {
+        return fs.list(pasta)
+    }
+
+    // divide por quebra de linha
+    vein _split_linhas(s: obsidian) -> Array<obsidian> {
+        forge partes: Array<obsidian> = []
+        forge n = ofs_str_len(s)
+        forge ini = 0
+        forge i = 0
+        while (i < n) {
+            if (ofs_str_char_at(s, i) == 10) {
+                ofs_array_push(partes, ofs_str_substr(s, ini, i - ini))
+                ini = i + 1
+            }
+            i++
+        }
+        if (ini < n) { ofs_array_push(partes, ofs_str_substr(s, ini, n - ini)) }
+        return partes
+    }
+
+    // Texto entre aspas simples para o shell (sh -c). Aspas internas viram '\''.
+    vein aspas(s: obsidian) -> obsidian {
+        forge out = "'"
+        forge n = ofs_str_len(s)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (c == 39) {
+                out = out + "'\\''"
+            } else {
+                out = out + ofs_str_substr(s, i, 1)
+            }
+            i++
+        }
+        return out + "'"
+    }
+
+    // Pasta-pai de um caminho ("a/b/c.txt" -> "a/b"; "c.txt" -> ".")
+    vein pai(caminho: obsidian) -> obsidian {
+        forge n = ofs_str_len(caminho)
+        forge i = n - 1
+        while (i >= 0) {
+            if (ofs_str_char_at(caminho, i) == 47) {
+                if (i == 0) { return "/" }
+                return ofs_str_substr(caminho, 0, i)
+            }
+            i--
+        }
+        return "."
+    }
+
+    // nome do ultimo segmento do caminho
+    vein nome_base(caminho: obsidian) -> obsidian {
+        forge n = ofs_str_len(caminho)
+        forge i = n - 1
+        while (i >= 0) {
+            if (ofs_str_char_at(caminho, i) == 47) { return ofs_str_substr(caminho, i + 1, n - i - 1) }
+            i--
+        }
+        return caminho
+    }
+
+    // copia um arquivo; throw se falhar
+    vein copia_arquivo(src: obsidian, dst: obsidian) -> void {
+        if (!fs.copy(src, dst)) { throw "Falha ao copiar " + src + " para " + dst }
+    }
+
+    // cp fonte pasta/: preserva o nome-base quando o destino e uma pasta.
+    vein copia_para_pasta(src: obsidian, pasta: obsidian) -> void {
+        forge nome = nome_base(src)
+        if (!fs.copy(src, fs.join(pasta, nome))) { throw "Falha ao copiar " + src + " para " + pasta }
+    }
+
+    // cp -r fonte destino/: cria uma subpasta com o nome da origem.
+    vein copia_recursiva_para_pasta(src: obsidian, pasta: obsidian) -> void {
+        forge nome = nome_base(src)
+        if (!fs.copy_all(src, fs.join(pasta, nome))) { throw "Falha ao copiar " + src + " para " + pasta }
+    }
+}

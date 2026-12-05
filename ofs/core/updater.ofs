@@ -1,0 +1,115 @@
+// TBX Translator (OFS) - verificacao de atualizacao pela ultima release do GitHub.
+// Porte de src/updater.rs (parte de consulta). Baixar e aplicar a atualizacao NAO foi portado
+// (depende de instaladores por sistema); a interface mostra o link da release.
+//
+//   updater.buscar()                         // roda em thread (tarefas.rodar): so HTTP
+//                                            // + tarefas.atualizacao(ATUALIZACAO_ACHADA, ..., json)
+//   forge r = updater.interpretar(texto)     // na thread principal: Lancamento
+//   updater.e_mais_nova(r.tag)               // true se a tag e mais nova que a versao atual
+//
+// Regra igual a do Rust (is_newer): compara os numeros da versao; uma versao estavel de mesmo
+// numero substitui uma versao alpha local.
+
+attach {http}
+attach {json}
+
+monolith Lancamento {
+    tag: obsidian
+    nome: obsidian
+    url: obsidian
+    corpo: obsidian
+    valido: bool
+}
+
+namespace updater {
+    forge URL_ULTIMA: obsidian = "https://api.github.com/repos/Samwns/TBX-Translator/releases/latest";
+    forge PAGINA: obsidian = "https://github.com/Samwns/TBX-Translator/releases/latest";
+    forge VERSAO: obsidian = "0.0.3-alpha";
+
+    vein versao_atual() -> obsidian { return VERSAO; }
+
+    // numeros da string (qualquer caractere que nao seja digito separa)
+    vein numeros(v: obsidian) -> Array<stone> {
+        forge r: Array<stone> = [];
+        forge n = ofs_str_len(v);
+        forge atual = -1;
+        forge i = 0;
+        while (i <= n) {
+            forge c = -1;
+            if (i < n) { c = ofs_str_char_at_known(v, i); }
+            if (c >= 48 && c <= 57) {
+                if (atual < 0) { atual = 0; }
+                atual = atual * 10 + (c - 48);
+            } else {
+                if (atual >= 0) { ofs_array_push(r, atual); }
+                atual = -1;
+            }
+            i++;
+        }
+        return r;
+    }
+
+    vein _parte(a: Array<stone>, i: stone) -> stone {
+        if (i < ofs_array_len(a)) { return ofs_array_get(a, i); }
+        return 0;
+    }
+
+    vein e_mais_nova(remota: obsidian) -> bool {
+        forge rn = numeros(remota);
+        forge cn = numeros(versao_atual());
+        forge total = ofs_array_len(rn);
+        if (ofs_array_len(cn) > total) { total = ofs_array_len(cn); }
+        forge i = 0;
+        while (i < total) {
+            forge a = _parte(rn, i);
+            forge b = _parte(cn, i);
+            if (a != b) { return a > b; }
+            i++;
+        }
+        // versao estavel com o mesmo numero substitui a alpha local
+        return ofs_str_contains(versao_atual(), "alpha") && !ofs_str_contains(remota, "alpha");
+    }
+
+    // Consulta a API (roda em thread). Nunca toca a interface.
+    vein buscar() -> void {
+        tremor {
+            forge r = http.request("GET", URL_ULTIMA, "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: TBX-Translator/" + VERSAO + "\r\n", "");
+            if (r.status == 200) {
+                tarefas.atualizacao(tarefas.ATUALIZACAO_ACHADA, 0, 0, r.body);
+            } else {
+                forge motivo = "Não foi possível consultar o GitHub (HTTP " + ofs_stone_to_obsidian(r.status) + ")";
+                if (r.status == 0) { motivo = "Não foi possível consultar o GitHub (sem resposta)"; }
+                tarefas.atualizacao(tarefas.ATUALIZACAO_ERRO, 0, 0, motivo);
+            }
+        } catch (e: obsidian) {
+            tarefas.atualizacao(tarefas.ATUALIZACAO_ERRO, 0, 0, "Não foi possível consultar o GitHub: " + e);
+        }
+    }
+
+    // Lê o JSON da release (thread principal). valido = false se nao for uma release.
+    vein interpretar(texto: obsidian) -> Lancamento {
+        forge l: Lancamento;
+        l.valido = false;
+        l.tag = "";
+        l.nome = "";
+        l.url = PAGINA;
+        l.corpo = "";
+        forge raiz = json.parse(texto);
+        if (raiz < 0 || json.kind(raiz) != json.K_OBJ) { return l; }
+        forge t = json.get(raiz, "tag_name");
+        if (t < 0 || !json.is_str(t)) { return l; }
+        l.tag = json.as_str(t);
+        forge n = json.get(raiz, "name");
+        if (n >= 0 && json.is_str(n)) { l.nome = json.as_str(n); }
+        if (l.nome == "") { l.nome = l.tag; }
+        forge u = json.get(raiz, "html_url");
+        if (u >= 0 && json.is_str(u)) { l.url = json.as_str(u); }
+        forge b = json.get(raiz, "body");
+        if (b >= 0 && json.is_str(b)) { l.corpo = json.as_str(b); }
+        l.valido = true;
+        return l;
+    }
+
+    // A instalacao automatica (baixar, aplicar e reiniciar) ainda nao foi portada.
+    vein aplicacao_automatica() -> bool { return false; }
+}

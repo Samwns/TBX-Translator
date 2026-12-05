@@ -1,0 +1,465 @@
+// TBX Translator (OFS) - editor de textos: abre a pasta de traducao, mostra os dialogos e salva.
+// Porte de src/editor_ui.rs (leitura e gravacao de .rpy, .txt e .json; o desenho fica em app.oal).
+//
+//   editor_ui.carregar(pasta_pai, pasta_traducao, motor)   // motor: 0 Ren'Py, 1 Unity, 2 Godot, 3 Unreal
+//   editor_ui.selecionar_arquivo(i) / editor_ui.ir_tags()   // sel = -1 mostra Nomes/Tags
+//   editor_ui.linhas_* : tabela das entradas visiveis (filtro em editor_ui.buscar)
+//   editor_ui.salvar_atual()                                 // grava o arquivo selecionado
+//
+// Os dados ficam em arrays paralelos: as entradas de cada arquivo sao contiguas
+// (arq_ini, arq_qtd). A busca de linhas usa find/sort de `process` (POSIX).
+
+attach {fs}
+attach {process}
+attach {json}
+
+namespace editor_ui {
+    forge arq_nome: Array<obsidian> = [];
+    forge arq_caminho: Array<obsidian> = [];
+    forge arq_tipo: Array<stone> = [];      // 0 = .rpy, 1 = .txt (Unity), 2 = .json
+    forge arq_ini: Array<stone> = [];
+    forge arq_qtd: Array<stone> = [];
+
+    forge ent_chave: Array<obsidian> = [];
+    forge ent_orig: Array<obsidian> = [];
+    forge ent_trad: Array<obsidian> = [];
+
+    forge sel: stone = -1;                  // arquivo selecionado; -1 = Nomes/Tags do jogo
+    forge vis: Array<stone> = [];           // indices em ent_* visiveis (arquivo atual + busca)
+    forge linha_sel: stone = -1;            // posicao em vis
+    forge busca: obsidian = "";
+    forge mensagem: obsidian = "";
+    forge mensagem_erro: bool = false;
+    forge sujo: bool = false;
+    forge pasta_dir: obsidian = "";
+
+    vein _tipo_de(caminho: obsidian) -> stone {
+        forge n = ofs_str_len(caminho);
+        if (n >= 4 && ofs_str_substr(caminho, n - 4, 4) == ".rpy") { return 0; }
+        if (n >= 4 && ofs_str_substr(caminho, n - 4, 4) == ".txt") { return 1; }
+        if (n >= 5 && ofs_str_substr(caminho, n - 5, 5) == ".json") { return 2; }
+        return -1;
+    }
+
+    forge MAIUSCULAS: obsidian = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    forge MINUSCULAS: obsidian = "abcdefghijklmnopqrstuvwxyz";
+
+    // minusculas ASCII (acentos ficam como estao)
+    vein _minusc(s: obsidian) -> obsidian {
+        forge r = "";
+        forge i = 0;
+        while (i < ofs_str_len(s)) {
+            forge c = ofs_str_char_at_known(s, i);
+            if (c >= 65 && c <= 90) {
+                r = r + ofs_str_substr(MINUSCULAS, c - 65, 1);
+            } else {
+                r = r + ofs_str_substr(s, i, 1);
+            }
+            i++;
+        }
+        return r;
+    }
+
+    // remove espacos e quebras das pontas
+    vein _trim(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s);
+        forge a = 0;
+        while (a < n && (ofs_str_char_at_known(s, a) == 32 || ofs_str_char_at_known(s, a) == 9 || ofs_str_char_at_known(s, a) == 13)) { a++; }
+        forge b = n;
+        while (b > a && (ofs_str_char_at_known(s, b - 1) == 32 || ofs_str_char_at_known(s, b - 1) == 9 || ofs_str_char_at_known(s, b - 1) == 13)) { b--; }
+        return ofs_str_substr(s, a, b - a);
+    }
+
+    // quebra em linhas (\n); o \r fica para o _trim de quem usa
+    vein _linhas(texto: obsidian) -> Array<obsidian> {
+        forge r: Array<obsidian> = [];
+        forge n = ofs_str_len(texto);
+        forge ini = 0;
+        forge i = 0;
+        while (i <= n) {
+            if (i == n || ofs_str_char_at_known(texto, i) == 10) {
+                ofs_array_push(r, ofs_str_substr(texto, ini, i - ini));
+                ini = i + 1;
+            }
+            i++;
+        }
+        return r;
+    }
+
+    vein _comeca(s: obsidian, pre: obsidian) -> bool {
+        if (ofs_str_len(s) < ofs_str_len(pre)) { return false; }
+        return ofs_str_substr(s, 0, ofs_str_len(pre)) == pre;
+    }
+
+    vein _termina(s: obsidian, suf: obsidian) -> bool {
+        forge n = ofs_str_len(s);
+        forge m = ofs_str_len(suf);
+        if (n < m) { return false; }
+        return ofs_str_substr(s, n - m, m) == suf;
+    }
+
+    // \" -> "
+    vein _desescapa(s: obsidian) -> obsidian {
+        forge r = "";
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        while (i < n) {
+            if (ofs_str_char_at_known(s, i) == 92 && i + 1 < n && ofs_str_char_at_known(s, i + 1) == 34) {
+                r = r + "\"";
+                i = i + 2;
+            } else {
+                r = r + ofs_str_substr(s, i, 1);
+                i++;
+            }
+        }
+        return r;
+    }
+
+    // " -> \"
+    vein _escapa(s: obsidian) -> obsidian {
+        forge r = "";
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        while (i < n) {
+            if (ofs_str_char_at_known(s, i) == 34) { r = r + "\\\""; } else { r = r + ofs_str_substr(s, i, 1); }
+            i++;
+        }
+        return r;
+    }
+
+    // indentacao inicial da linha
+    vein _indent(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        while (i < n && (ofs_str_char_at_known(s, i) == 32 || ofs_str_char_at_known(s, i) == 9)) { i++; }
+        return ofs_str_substr(s, 0, i);
+    }
+
+    // aspas simples ou o “ tipográfico marcam dialogo
+    vein _tem_aspas(s: obsidian) -> bool {
+        return ofs_str_contains(s, "\"") || ofs_str_contains(s, "“");
+    }
+
+    vein _add(chave: obsidian, orig: obsidian, trad: obsidian) -> void {
+        ofs_array_push(ent_chave, chave);
+        ofs_array_push(ent_orig, orig);
+        ofs_array_push(ent_trad, trad);
+    }
+
+    // .rpy: "old" / "new" e "# fala" seguido da linha traduzida (igual a parse_rpy_file)
+    vein _ler_rpy(texto: obsidian, ini_ent: stone) -> stone {
+        forge ls = _linhas(texto);
+        forge n = ofs_array_len(ls);
+        forge i = 0;
+        forge cont = 0;
+        while (i < n) {
+            forge linha = _trim(ofs_array_get(ls, i));
+            if (_comeca(linha, "old \"") && _termina(linha, "\"") && ofs_str_len(linha) >= 6) {
+                forge orig = _desescapa(ofs_str_substr(linha, 5, ofs_str_len(linha) - 6));
+                forge trad = "";
+                if (i + 1 < n) {
+                    forge prox = _trim(ofs_array_get(ls, i + 1));
+                    if (_comeca(prox, "new \"") && _termina(prox, "\"") && ofs_str_len(prox) >= 6) {
+                        trad = _desescapa(ofs_str_substr(prox, 5, ofs_str_len(prox) - 6));
+                        i++;
+                    }
+                }
+                _add("line_" + ofs_stone_to_obsidian(i), orig, trad);
+                cont++;
+            } else if (_comeca(linha, "# ") && _tem_aspas(linha)) {
+                forge orig_l = _trim(ofs_str_substr(linha, 2, ofs_str_len(linha) - 2));
+                forge trad_l = "";
+                if (i + 1 < n) {
+                    forge prox2 = _trim(ofs_array_get(ls, i + 1));
+                    if (!_comeca(prox2, "#") && _tem_aspas(prox2)) {
+                        trad_l = prox2;
+                        i++;
+                    }
+                }
+                _add("line_" + ofs_stone_to_obsidian(i), orig_l, trad_l);
+                cont++;
+            }
+            i++;
+        }
+        return cont;
+    }
+
+    // .txt do Unity: chave=valor (comentarios # e //)
+    vein _ler_txt(texto: obsidian) -> stone {
+        forge ls = _linhas(texto);
+        forge cont = 0;
+        forge i = 0;
+        while (i < ofs_array_len(ls)) {
+            forge linha = _trim(ofs_array_get(ls, i));
+            if (ofs_str_len(linha) > 0 && !_comeca(linha, "#") && !_comeca(linha, "//")) {
+                forge eq = 0;
+                forge m = ofs_str_len(linha);
+                while (eq < m && ofs_str_char_at_known(linha, eq) != 61) { eq++; }
+                if (eq < m) {
+                    forge k = _trim(ofs_str_substr(linha, 0, eq));
+                    forge v = _trim(ofs_str_substr(linha, eq + 1, m - eq - 1));
+                    _add(k, k, v);
+                    cont++;
+                }
+            }
+            i++;
+        }
+        return cont;
+    }
+
+    // .json: objeto plano chave -> texto
+    vein _ler_json(texto: obsidian) -> stone {
+        forge raiz = json.parse(texto);
+        if (raiz < 0 || json.kind(raiz) != json.K_OBJ) { return 0; }
+        forge ks = json.keys(raiz);
+        forge cont = 0;
+        forge i = 0;
+        while (i < ofs_array_len(ks)) {
+            forge k: obsidian = ofs_array_get(ks, i);
+            forge id = json.get(raiz, k);
+            forge v = "";
+            if (id >= 0 && json.is_str(id)) { v = json.as_str(id); }
+            _add(k, k, v);
+            cont++;
+            i++;
+        }
+        return cont;
+    }
+
+    // Abre a pasta de traducao. base = pasta do jogo (a pasta do executavel, sem o arquivo).
+    vein carregar(base: obsidian, pasta: obsidian, motor: stone) -> bool {
+        limpar();
+        forge nome = pasta;
+        if (ofs_str_len(_trim(pasta)) == 0) { nome = "portuguese"; }
+        forge dir = base + "/game/tl/" + nome;
+        if (motor == 1) { dir = base + "/TBX_Workspace_" + nome; }
+        if (motor == 2) { dir = base + "/TBX_Workspace_Godot_" + nome; }
+        pasta_dir = dir;
+        if (!paths.pasta_existe(dir)) {
+            mensagem = "Diretório de tradução não encontrado:\n" + dir;
+            mensagem_erro = true;
+            return false;
+        }
+        forge ls = fs.walk(dir);
+        forge i = 0;
+        while (i < ofs_array_len(ls)) {
+            forge caminho = ofs_array_get(ls, i);
+            forge tipo = _tipo_de(caminho);
+            if (tipo >= 0) {
+                forge ini = ofs_array_len(ent_chave);
+                forge texto = fs.read(caminho);
+                forge cont = 0;
+                if (tipo == 0) { cont = _ler_rpy(texto, ini); }
+                if (tipo == 1) { cont = _ler_txt(texto); }
+                if (tipo == 2) { cont = _ler_json(texto); }
+                if (cont > 0) {
+                    ofs_array_push(arq_nome, ofs_str_substr(caminho, ofs_str_len(dir) + 1, ofs_str_len(caminho) - ofs_str_len(dir) - 1));
+                    ofs_array_push(arq_caminho, caminho);
+                    ofs_array_push(arq_tipo, tipo);
+                    ofs_array_push(arq_ini, ini);
+                    ofs_array_push(arq_qtd, cont);
+                } else {
+                    // sem dialogos: descarta as entradas (nao houve nenhuma)
+                }
+            }
+            i++;
+        }
+        if (ofs_array_len(arq_nome) > 0) {
+            sel = 0;
+            atualizar_vis();
+            mensagem = "";
+            return true;
+        }
+        mensagem = "Nenhum arquivo de tradução com diálogos foi encontrado nesta pasta.";
+        mensagem_erro = false;
+        return true;
+    }
+
+    vein limpar() -> void {
+        arq_nome = [];
+        arq_caminho = [];
+        arq_tipo = [];
+        arq_ini = [];
+        arq_qtd = [];
+        ent_chave = [];
+        ent_orig = [];
+        ent_trad = [];
+        sel = -1;
+        vis = [];
+        linha_sel = -1;
+        mensagem = "";
+        mensagem_erro = false;
+        sujo = false;
+    }
+
+    vein tem_arquivos() -> bool { return ofs_array_len(arq_nome) > 0; }
+    vein tem_arquivo() -> bool { return sel >= 0; }
+
+    // filtro e arquivo atual -> vis
+    vein atualizar_vis() -> void {
+        vis = [];
+        linha_sel = -1;
+        if (sel < 0 || sel >= ofs_array_len(arq_ini)) { return; }
+        forge filtro = _minusc(busca);
+        forge ini = ofs_array_get(arq_ini, sel);
+        forge fim = ini + ofs_array_get(arq_qtd, sel);
+        forge i = ini;
+        while (i < fim) {
+            if (ofs_str_len(filtro) == 0 || ofs_str_contains(_minusc(ofs_array_get(ent_orig, i)), filtro) || ofs_str_contains(_minusc(ofs_array_get(ent_trad, i)), filtro)) {
+                ofs_array_push(vis, i);
+            }
+            i++;
+        }
+    }
+
+    vein buscar(texto: obsidian) -> void {
+        busca = texto;
+        atualizar_vis();
+    }
+
+    vein selecionar_arquivo(i: stone) -> void {
+        sel = i;
+        mensagem = "";
+        atualizar_vis();
+    }
+
+    vein ir_tags() -> void {
+        sel = -1;
+        vis = [];
+        linha_sel = -1;
+        mensagem = "";
+    }
+
+    vein arquivos_count() -> stone { return ofs_array_len(arq_nome); }
+    vein arquivos_nome(i: stone) -> obsidian { return ofs_array_get(arq_nome, i); }
+    // rotulo da barra lateral: "nome (entradas)", como o Rust
+    vein arquivos_rotulo(i: stone) -> obsidian {
+        return ofs_array_get(arq_nome, i) + " (" + ofs_stone_to_obsidian(ofs_array_get(arq_qtd, i)) + ")";
+    }
+    vein arquivos_on(i: stone) -> bool { return sel == i; }
+    vein arquivos_sub(i: stone) -> obsidian {
+        return ofs_stone_to_obsidian(ofs_array_get(arq_qtd, i)) + " entradas";
+    }
+
+    // tabela de entradas visiveis
+    vein linhas_count() -> stone { return ofs_array_len(vis); }
+    vein linhas_numero(i: stone) -> obsidian { return ofs_stone_to_obsidian(ofs_array_get(vis, i) - ofs_array_get(arq_ini, sel) + 1); }
+    vein linhas_original(i: stone) -> obsidian { return ofs_array_get(ent_orig, ofs_array_get(vis, i)); }
+    vein linhas_traducao(i: stone) -> obsidian { return ofs_array_get(ent_trad, ofs_array_get(vis, i)); }
+
+    vein selecionar_linha(i: stone) -> void { linha_sel = i; }
+
+    // cartoes do editor (como o Rust: #n, chave, Original + Copiar, Traducao editavel)
+    vein linhas_chave(i: stone) -> obsidian { return ofs_array_get(ent_chave, ofs_array_get(vis, i)); }
+    vein linhas_tem_chave(i: stone) -> bool { return ofs_str_len(linhas_chave(i)) > 0; }
+    vein linhas_rotulo(i: stone) -> obsidian { return "#" + linhas_numero(i) + ":"; }
+    // o editor do cartao i mudou: grava a traducao da entrada
+    vein alterar_linha(i: stone, texto: obsidian) -> void {
+        if (i < 0 || i >= ofs_array_len(vis)) { return; }
+        ofs_array_set(ent_trad, ofs_array_get(vis, i), texto);
+        sujo = true;
+    }
+
+    vein tem_linha() -> bool { return linha_sel >= 0 && linha_sel < ofs_array_len(vis); }
+    vein original_sel() -> obsidian {
+        if (!tem_linha()) { return ""; }
+        return ofs_array_get(ent_orig, ofs_array_get(vis, linha_sel));
+    }
+    vein traducao_sel() -> obsidian {
+        if (!tem_linha()) { return ""; }
+        return ofs_array_get(ent_trad, ofs_array_get(vis, linha_sel));
+    }
+
+    // o editor avisa cada alteracao com o texto novo
+    vein alterar(texto: obsidian) -> void {
+        if (!tem_linha()) { return; }
+        ofs_array_set(ent_trad, ofs_array_get(vis, linha_sel), texto);
+        sujo = true;
+    }
+
+    // Grava o .rpy: troca as linhas "new" e as linhas traduzidas, na ordem das entradas
+    vein _gravar_rpy(caminho: obsidian, ini: stone, qtd: stone) -> bool {
+        forge ls = _linhas(fs.read(caminho));
+        forge n = ofs_array_len(ls);
+        forge e = 0;
+        forge i = 0;
+        while (i < n && e < qtd) {
+            forge linha = _trim(ofs_array_get(ls, i));
+            if (_comeca(linha, "old \"") && _termina(linha, "\"")) {
+                if (i + 1 < n) {
+                    forge prox = _trim(ofs_array_get(ls, i + 1));
+                    if (_comeca(prox, "new \"") && _termina(prox, "\"")) {
+                        forge ind = _indent(ofs_array_get(ls, i + 1));
+                        ofs_array_set(ls, i + 1, ind + "new \"" + _escapa(ofs_array_get(ent_trad, ini + e)) + "\"");
+                        e++;
+                        i++;
+                    }
+                }
+            } else if (_comeca(linha, "# ") && _tem_aspas(linha)) {
+                if (i + 1 < n) {
+                    forge prox2 = _trim(ofs_array_get(ls, i + 1));
+                    if (!_comeca(prox2, "#") && _tem_aspas(prox2)) {
+                        forge ind2 = _indent(ofs_array_get(ls, i + 1));
+                        ofs_array_set(ls, i + 1, ind2 + ofs_array_get(ent_trad, ini + e));
+                        e++;
+                        i++;
+                    }
+                }
+            }
+            i++;
+        }
+        forge saida = "";
+        forge k = 0;
+        while (k < n) {
+            if (k > 0) { saida = saida + "\n"; }
+            saida = saida + ofs_array_get(ls, k);
+            k++;
+        }
+        return fs.write(caminho, saida);
+    }
+
+    vein _gravar_txt(caminho: obsidian, ini: stone, qtd: stone) -> bool {
+        forge saida = "";
+        forge k = 0;
+        while (k < qtd) {
+            saida = saida + ofs_array_get(ent_orig, ini + k) + "=" + ofs_array_get(ent_trad, ini + k) + "\n";
+            k++;
+        }
+        return fs.write(caminho, saida);
+    }
+
+    vein _gravar_json(caminho: obsidian, ini: stone, qtd: stone) -> bool {
+        forge o = json.obj();
+        forge k = 0;
+        while (k < qtd) {
+            json.put(o, ofs_array_get(ent_orig, ini + k), json.str(ofs_array_get(ent_trad, ini + k)));
+            k++;
+        }
+        return fs.write(caminho, json.stringify_indent(o, "  ") + "\n");
+    }
+
+    // grava o arquivo selecionado
+    vein salvar_atual() -> bool {
+        if (sel < 0 || sel >= ofs_array_len(arq_nome)) { return false; }
+        forge ini = ofs_array_get(arq_ini, sel);
+        forge qtd = ofs_array_get(arq_qtd, sel);
+        forge caminho = ofs_array_get(arq_caminho, sel);
+        forge tipo = ofs_array_get(arq_tipo, sel);
+        forge ok = false;
+        if (tipo == 0) { ok = _gravar_rpy(caminho, ini, qtd); }
+        if (tipo == 1) { ok = _gravar_txt(caminho, ini, qtd); }
+        if (tipo == 2) { ok = _gravar_json(caminho, ini, qtd); }
+        if (ok) {
+            sujo = false;
+            mensagem = "Arquivo '" + ofs_array_get(arq_nome, sel) + "' salvo com sucesso!";
+            mensagem_erro = false;
+        } else {
+            mensagem = "Erro ao salvar '" + ofs_array_get(arq_nome, sel) + "'";
+            mensagem_erro = true;
+        }
+        return ok;
+    }
+
+    // caminho do arquivo de Nomes/Tags na pasta de traducao (Ren'Py: tl/; os outros: workspace)
+    vein caminho_tags(motor: stone) -> obsidian { return pasta_dir + "/tbx_tags.txt"; }
+}

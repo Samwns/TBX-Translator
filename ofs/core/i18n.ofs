@@ -1,0 +1,119 @@
+// TBX Translator (OFS) - textos da interface, carregados dos locales/*.json em tempo de execucao.
+// Porte de src/i18n.rs e locales_gen.rs (o Rust embutia os JSON; aqui leem-se do disco).
+//
+//   i18n.definir("pt_BR")          // idioma da interface (config ui_language)
+//   i18n.t("aba_traduzir")         // texto; sem traducao devolve a propria chave
+//   i18n.tx("btn_font", "Texto")   // texto; sem traducao devolve o padrao (pt-BR do codigo)
+//
+// Ordem de busca (igual ao i18n.rs): codigo exato (com '-' no lugar de '_'), o prefixo antes de
+// '_' ou '-', depois "en" e "pt". A pasta dos locales e <TBX_RAIZ>/locales (ou ./locales).
+// Os textos carregados ficam em textmap (um por idioma); json.* so e usado na thread principal.
+
+attach {json}
+attach {fs}
+attach {textmap}
+
+namespace i18n {
+    forge CODIGOS: Array<obsidian> = ["af", "am", "ar", "az", "be", "bg", "bn", "bs", "ca", "ceb", "co", "cs", "cy", "da", "de", "el", "en", "eo", "es", "et", "eu", "fa", "fi", "fr", "fy", "ga", "gd", "gl", "gu", "ha", "haw", "hi", "hmn", "hr", "ht", "hu", "hy", "id", "ig", "is", "it", "iw", "ja", "jw", "ka", "kk", "km", "kn", "ko", "ku", "ky", "la", "lb", "lo", "lt", "lv", "mg", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "ne", "nl", "no", "ny", "pa", "pl", "ps", "pt", "ro", "ru", "sd", "si", "sk", "sl", "sm", "sn", "so", "sq", "sr", "st", "su", "sv", "sw", "ta", "te", "tg", "th", "tl", "tr", "uk", "ur", "uz", "vi", "xh", "yi", "yo", "zh-CN", "zh-TW", "zu"];
+    forge _idioma: obsidian = "pt_BR";
+    forge _mapas: stone = -1;       // textmap: codigo -> id do textmap do idioma (-2 = nao existe)
+
+    vein definir(codigo: obsidian) -> void {
+        _idioma = codigo;
+    }
+
+    vein idioma() -> obsidian { return _idioma; }
+
+    vein codigos() -> Array<obsidian> { return CODIGOS; }
+
+    // TBX_LOCALES; <TBX_RAIZ>/locales; ./locales; ../locales (app rodado dentro de TBX_Translator/ofs)
+    vein pasta() -> obsidian {
+        forge d = env.get("TBX_LOCALES");
+        if (ofs_str_len(d) > 0) { return d; }
+        if (fs.exists(paths.junto("locales/pt.json"))) { return paths.junto("locales"); }
+        if (fs.exists("locales/pt.json")) { return "locales"; }
+        return "../locales";
+    }
+
+    // "pt_BR" -> "pt-BR"; "zh-CN" fica igual
+    vein _exato(codigo: obsidian) -> obsidian {
+        forge n = ofs_str_len(codigo);
+        forge r = "";
+        forge i = 0;
+        while (i < n) {
+            forge c = ofs_str_char_at_known(codigo, i);
+            if (c == 95) { r = r + "-"; } else { r = r + ofs_str_substr(codigo, i, 1); }
+            i++;
+        }
+        return r;
+    }
+
+    // prefixo antes de '_' ou '-' ("pt_BR" -> "pt")
+    vein _base(codigo: obsidian) -> obsidian {
+        forge n = ofs_str_len(codigo);
+        forge i = 0;
+        while (i < n) {
+            forge c = ofs_str_char_at_known(codigo, i);
+            if (c == 95 || c == 45) { return ofs_str_substr(codigo, 0, i); }
+            i++;
+        }
+        return codigo;
+    }
+
+    // Carrega (uma vez) o textmap de um codigo. -1 se o arquivo nao existe ou e invalido.
+    vein _mapa_de(codigo: obsidian) -> stone {
+        if (ofs_str_len(codigo) == 0) { return -1; }
+        if (_mapas < 0) { _mapas = textmap.new(); }
+        forge ja = textmap.get(_mapas, codigo);
+        if (ja == -2) { return -1; }
+        if (ja >= 0) { return ja; }
+        forge caminho = pasta() + "/" + codigo + ".json";
+        if (!fs.exists(caminho)) {
+            textmap.set(_mapas, codigo, -2);
+            return -1;
+        }
+        forge raiz = json.parse(fs.read(caminho));
+        if (raiz < 0 || json.kind(raiz) != json.K_OBJ) {
+            textmap.set(_mapas, codigo, -2);
+            return -1;
+        }
+        forge m = textmap.new();
+        forge ks = json.keys(raiz);
+        forge i = 0;
+        while (i < ofs_array_len(ks)) {
+            forge chave: obsidian = ofs_array_get(ks, i);
+            forge id = json.get(raiz, chave);
+            if (id >= 0 && json.is_str(id)) { textmap.set_str(m, chave, json.as_str(id)); }
+            i++;
+        }
+        textmap.set(_mapas, codigo, m);
+        return m;
+    }
+
+    // Texto da chave na cadeia de idiomas; "" se nenhum tiver.
+    vein _buscar(chave: obsidian) -> obsidian {
+        forge exato = _exato(_idioma);
+        forge cand: Array<obsidian> = [exato, _base(exato), "en", "pt"];
+        forge i = 0;
+        while (i < ofs_array_len(cand)) {
+            forge m = _mapa_de(ofs_array_get(cand, i));
+            if (m >= 0 && textmap.has(m, chave)) {
+                return textmap.get_str(m, chave);
+            }
+            i++;
+        }
+        return "";
+    }
+
+    vein t(chave: obsidian) -> obsidian {
+        forge v = _buscar(chave);
+        if (ofs_str_len(v) == 0) { return chave; }
+        return v;
+    }
+
+    vein tx(chave: obsidian, padrao: obsidian) -> obsidian {
+        forge v = _buscar(chave);
+        if (ofs_str_len(v) == 0) { return padrao; }
+        return v;
+    }
+}

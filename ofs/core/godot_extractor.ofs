@@ -1,0 +1,2446 @@
+// TBX Translator (OFS) - extrator e injetor de textos de jogos Godot.
+// Porte de src/godot_extractor.rs. Usa godot_pck (leitor do PCK), gdre_tools e o
+// binario do Godot (cache ou `godot` do PATH), via process.
+//
+// Desvios (ver CONTRATO.md, secao MOTORES):
+//   - tx/cancelled: tarefas.* com `motor`; erros sao throw.
+//   - config: tags_ignoradas (APP calcula com get_active_tags(<saida>/tbx_tags.txt, 2)) e usar_pivo.
+//   - Regex do Rust (DTL_*, TSCN_*, JSON_*, CFG_*, STORY, PROTECT, PO_*) escritas a mao,
+//     com o mesmo criterio de casamento (primeiro casamento, lazy onde o Rust e lazy).
+//   - Textos e entradas do PCK passam por buffers crus (xenolith) quando sao binarios.
+//   - O patcher headless tem timeout de 300 s (timeout(1)); cancelamento so entre etapas.
+
+attach {process}
+attach {fs}
+attach {zip}
+attach {utf8}
+attach {textmap}
+attach {xenolith}
+attach {strbuf}
+attach {chrono}
+attach {sort}
+attach {F:tarefas.ofs}
+attach {F:paths.ofs}
+attach {F:api.ofs}
+attach {F:dictionary.ofs}
+attach {F:godot_pck.ofs}
+attach {F:gdre_tools.ofs}
+
+// resultado de um casamento de regex: campos conforme cada regex (ver cada uso)
+monolith GodotCasa {
+    ok: bool
+    prefixo: obsidian
+    texto: obsidian
+    sufixo: obsidian
+    extra: obsidian
+    extra2: obsidian
+}
+
+// locais nativos: caminhos dos .translation e codigos de locale
+monolith GodotLocales {
+    caminhos: Array<obsidian>
+    codigos: Array<obsidian>
+}
+
+// mapa chave->valor com indice (textmap) e listas paralelas
+monolith GodotMapa {
+    chaves: Array<obsidian>
+    valores: Array<obsidian>
+    indice: stone
+}
+
+// chave -> lista de ids (message_ids do Rust), com indice
+monolith GodotIds {
+    chaves: Array<obsidian>
+    listas: Array<Array<obsidian>>
+    indice: stone
+}
+
+// pares (msgid, msgstr) de um .po (parse_po_catalog)
+monolith GodotPares {
+    chaves: Array<obsidian>
+    listas: Array<obsidian>
+}
+
+// acumulador de message_ids (lista de ids por fonte) e total de fontes
+monolith GodotIdsAcc {
+    g: GodotIds
+    total: stone
+}
+
+// versao do Godot: major (3/4) e "M.m-canal"
+monolith GodotVersao {
+    major: stone
+    versao: obsidian
+}
+
+namespace godot_extractor {
+
+    // ---------- texto basico ----------
+
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && _espaco(ofs_str_char_at(s, a))) { a++ }
+        forge b = n
+        while (b > a && _espaco(ofs_str_char_at(s, b - 1))) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    vein _espaco(c: stone) -> bool {
+        return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13
+    }
+
+    vein _find(s: obsidian, sub: obsidian, desde: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(sub)
+        forge i = desde
+        while (i + m <= n) {
+            forge j = 0
+            while (j < m && ofs_str_char_at(s, i + j) == ofs_str_char_at(sub, j)) { j++ }
+            if (j == m) { return i }
+            i++
+        }
+        return -1
+    }
+
+    vein _replace_todos(s: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        if (ofs_str_len(de) == 0) { return s }
+        forge out = ""
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(de)
+        forge pos = 0
+        forge k = _find(s, de, 0)
+        while (k >= 0) {
+            out = out + ofs_str_substr(s, pos, k - pos) + para
+            pos = k + m
+            k = _find(s, de, pos)
+        }
+        return out + ofs_str_substr(s, pos, n - pos)
+    }
+
+    vein _comeca(s: obsidian, pref: obsidian) -> bool {
+        if (ofs_str_len(s) < ofs_str_len(pref)) { return false }
+        return ofs_str_eq(ofs_str_substr(s, 0, ofs_str_len(pref)), pref)
+    }
+
+    vein _termina(s: obsidian, suf: obsidian) -> bool {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(suf)
+        if (n < m) { return false }
+        return ofs_str_eq(ofs_str_substr(s, n - m, m), suf)
+    }
+
+    vein _minusc(s: obsidian) -> obsidian {
+        return utf8.lower(s)
+    }
+
+    // letra (ASCII ou byte >= 128, aproximacao de char::is_alphabetic)
+    vein _letra(c: stone) -> bool {
+        return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128
+    }
+
+    vein _tem_letra(s: obsidian) -> bool {
+        forge k = 0
+        while (k < ofs_str_len(s)) {
+            if (_letra(ofs_str_char_at(s, k))) { return true }
+            k++
+        }
+        return false
+    }
+
+    vein _palavra(c: stone) -> bool {
+        return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+    }
+
+    // linhas como str::lines(): tira \n e um \r final
+    vein _linhas(s: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge n = ofs_str_len(s)
+        forge ini = 0
+        forge i = 0
+        while (i < n) {
+            if (ofs_str_char_at(s, i) == 10) {
+                forge fim = i
+                if (fim > ini && ofs_str_char_at(s, fim - 1) == 13) { fim = fim - 1 }
+                ofs_array_push(out, ofs_str_substr(s, ini, fim - ini))
+                ini = i + 1
+            }
+            i++
+        }
+        if (ini < n) {
+            forge fim2 = n
+            if (fim2 > ini && ofs_str_char_at(s, fim2 - 1) == 13) { fim2 = fim2 - 1 }
+            ofs_array_push(out, ofs_str_substr(s, ini, fim2 - ini))
+        }
+        return out
+    }
+
+    // ---------- caminhos e locale ----------
+
+    // troca a extensao (Path::with_extension)
+    vein _troca_ext(p: obsidian, ext: obsidian) -> obsidian {
+        forge n = ofs_str_len(p)
+        forge i = n - 1
+        while (i > 0) {
+            if (ofs_str_char_at(p, i) == 46) {
+                forge c = ofs_str_char_at(p, i - 1)
+                if (c == 47) { break }
+                return ofs_str_substr(p, 0, i) + "." + ext
+            }
+            if (ofs_str_char_at(p, i) == 47) { break }
+            i--
+        }
+        return p + "." + ext
+    }
+
+    vein _nome_base(p: obsidian) -> obsidian {
+        return paths.nome_base(p)
+    }
+
+    vein _ext_min(p: obsidian) -> obsidian {
+        forge nome = _nome_base(p)
+        forge k = ofs_str_len(nome) - 1
+        while (k > 0) {
+            if (ofs_str_char_at(nome, k) == 46) { return _minusc(ofs_str_substr(nome, k + 1, ofs_str_len(nome) - k - 1)) }
+            k--
+        }
+        return ""
+    }
+
+    // radical do nome (file_stem)
+    vein _radical(p: obsidian) -> obsidian {
+        forge nome = _nome_base(p)
+        forge k = ofs_str_len(nome) - 1
+        while (k > 0) {
+            if (ofs_str_char_at(nome, k) == 46) { return ofs_str_substr(nome, 0, k) }
+            k--
+        }
+        return nome
+    }
+
+    // caminho "res://" normalizado para comparacao
+    vein _norm_res(p: obsidian) -> obsidian {
+        forge t = _replace_todos(p, "\\", "/")
+        while (_comeca(t, "res://")) { t = ofs_str_substr(t, 6, ofs_str_len(t) - 6) }
+        while (ofs_str_len(t) > 0 && ofs_str_char_at(t, 0) == 47) { t = ofs_str_substr(t, 1, ofs_str_len(t) - 1) }
+        return _minusc(t)
+    }
+
+    // locale do arquivo .po/.translation pelo nome (po_file_locale), "" se nao for locale
+    vein _po_locale(norm: obsidian) -> obsidian {
+        forge k = ofs_str_len(norm) - 1
+        while (k >= 0 && ofs_str_char_at(norm, k) != 47) { k-- }
+        forge nome = ofs_str_substr(norm, k + 1, ofs_str_len(norm) - k - 1)
+        forge stem = ""
+        if (_termina(nome, ".po")) {
+            stem = ofs_str_substr(nome, 0, ofs_str_len(nome) - 3)
+        } else if (_comeca(nome, "locale.") && _termina(nome, ".translation")) {
+            stem = ofs_str_substr(nome, 7, ofs_str_len(nome) - 7 - 12)
+        } else {
+            return ""
+        }
+        if (ofs_str_len(stem) == 0) { return "" }
+        // base: 2-3 letras minusculas; depois _REGIAO alfanumerica (<= 4)
+        forge base_fim = 0
+        while (base_fim < ofs_str_len(stem) && ofs_str_char_at(stem, base_fim) != 95) { base_fim++ }
+        if (base_fim < 2 || base_fim > 3) { return "" }
+        forge q = 0
+        while (q < base_fim) {
+            forge c = ofs_str_char_at(stem, q)
+            if (!(c >= 97 && c <= 122)) { return "" }
+            q++
+        }
+        forge r = base_fim
+        while (r < ofs_str_len(stem)) {
+            if (ofs_str_char_at(stem, r) == 95) {
+                forge s2 = r + 1
+                while (s2 < ofs_str_len(stem) && ofs_str_char_at(stem, s2) != 95) {
+                    forge c2 = ofs_str_char_at(stem, s2)
+                    if (!((c2 >= 48 && c2 <= 57) || (c2 >= 65 && c2 <= 90) || (c2 >= 97 && c2 <= 122))) { return "" }
+                    s2++
+                }
+                if (s2 - r - 1 > 4) { return "" }
+                r = s2
+            } else {
+                r++
+            }
+        }
+        return stem
+    }
+
+    // is_locale_resource: "locale/", "/locale/" ou nome de locale (po/translation)
+    vein _e_locale_res(norm: obsidian) -> bool {
+        if (_comeca(norm, "locale/") || ofs_str_contains(norm, "/locale/")) { return true }
+        return ofs_str_len(_po_locale(norm)) > 0
+    }
+
+    vein _pertence_locale(caminho: obsidian, locale_sel: obsidian) -> bool {
+        forge norm = _norm_res(caminho)
+        forge loc = _minusc(locale_sel)
+        if (!_e_locale_res(norm)) { return ofs_str_eq(_minusc(locale_sel), "en") }
+        if (_termina(norm, "locale/po/" + loc + ".po")) { return true }
+        if (_termina(norm, "locale." + loc + ".translation")) { return true }
+        forge pl = _po_locale(norm)
+        if (ofs_str_len(pl) > 0) {
+            if (ofs_str_eq(_minusc(pl), loc)) { return true }
+            if (ofs_str_eq(api.get_lang_code_of_locale(pl), api.get_lang_code_of_locale(locale_sel))) { return true }
+        }
+        return false
+    }
+
+    vein _editor_l10n(caminho: obsidian) -> bool {
+        forge p = _norm_res(caminho)
+        if (!ofs_str_contains(p, "addons/") && !_comeca(p, ".godot/")) { return false }
+        return ofs_str_contains(p, "/l10n/") || ofs_str_contains(p, "/translations/") || ofs_str_contains(p, "/translation/") || ofs_str_contains(p, "/i18n/") || ofs_str_contains(p, "/localization/") || ofs_str_contains(p, "/locales/")
+    }
+
+    vein _editor_cache(caminho: obsidian) -> bool {
+        forge p = _minusc(_norm_res(caminho))
+        if (_comeca(p, ".godot/") || ofs_str_contains(p, "/.godot/") || _termina(p, ".import")) { return true }
+        return _termina(p, ".gdnative") && ofs_str_contains(p, "editor")
+    }
+
+    vein _story(caminho: obsidian) -> bool {
+        forge p = _norm_res(caminho)
+        return _comeca(p, "data/") && ofs_str_contains(p, "/cutscene/") && _termina(p, "/script.cfg")
+    }
+
+    vein _binario_cena(caminho: obsidian) -> bool {
+        forge p = _norm_res(caminho)
+        return _termina(p, ".scn") || _termina(p, ".res")
+    }
+
+    // ---------- resolucao de locale (API) ----------
+
+    // resolve_native_locale: codigo exato (sem caixa) ou prefixo "<codigo>_"; "" se nao achar
+    vein resolve_native_locale(selected_language: obsidian, disponiveis: Array<obsidian>) -> obsidian {
+        forge pedido = _minusc(api.get_lang_code(selected_language))
+        forge k = 0
+        while (k < ofs_array_len(disponiveis)) {
+            if (ofs_str_eq(_minusc(ofs_array_get(disponiveis, k)), pedido)) { return ofs_array_get(disponiveis, k) }
+            k++
+        }
+        k = 0
+        while (k < ofs_array_len(disponiveis)) {
+            forge c = _minusc(ofs_array_get(disponiveis, k))
+            if (_comeca(c, pedido + "_")) { return ofs_array_get(disponiveis, k) }
+            k++
+        }
+        return ""
+    }
+
+    // ---------- casamentos de regex (escritos a mao) ----------
+
+    vein _sem_casa() -> GodotCasa {
+        forge c: GodotCasa
+        c.ok = false
+        c.prefixo = ""
+        c.texto = ""
+        c.sufixo = ""
+        c.extra = ""
+        c.extra2 = ""
+        return c
+    }
+
+    // DTL_SPEAKER_RE: ^(\s*[^:\r\n]+:\s*)(.+?)(\r?\n)?$
+    vein _re_speaker(linha: obsidian) -> GodotCasa {
+        forge n = ofs_str_len(linha)
+        forge c = _find(linha, ":", 0)
+        if (c < 1) { return _sem_casa() }
+        forge k = 0
+        while (k < c) {
+            forge ch = ofs_str_char_at(linha, k)
+            if (ch == 13 || ch == 10) { return _sem_casa() }
+            k++
+        }
+        forge w = c + 1
+        forge e = w
+        while (e < n && _espaco(ofs_str_char_at(linha, e))) { e++ }
+        forge r: GodotCasa
+        r.ok = true
+        r.extra = ""
+        r.extra2 = ""
+        r.sufixo = ""
+        if (e < n) {
+            r.prefixo = ofs_str_substr(linha, 0, e)
+            r.texto = ofs_str_substr(linha, e, n - e)
+            return r
+        }
+        if (e - w >= 1) {
+            r.prefixo = ofs_str_substr(linha, 0, n - 1)
+            r.texto = ofs_str_substr(linha, n - 1, 1)
+            return r
+        }
+        return _sem_casa()
+    }
+
+    // DTL_CHOICE_RE: ^(\s*-\s+)(.+?)(\r?\n)?$
+    vein _re_escolha(linha: obsidian) -> GodotCasa {
+        forge n = ofs_str_len(linha)
+        forge p = 0
+        while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+        if (p >= n || ofs_str_char_at(linha, p) != 45) { return _sem_casa() }
+        forge q = p + 1
+        forge w = q
+        while (w < n && _espaco(ofs_str_char_at(linha, w))) { w++ }
+        if (w - q < 1) { return _sem_casa() }
+        forge r: GodotCasa
+        r.ok = true
+        r.extra = ""
+        r.extra2 = ""
+        r.sufixo = ""
+        if (w < n) {
+            r.prefixo = ofs_str_substr(linha, 0, w)
+            r.texto = ofs_str_substr(linha, w, n - w)
+            return r
+        }
+        if (w - q >= 2) {
+            r.prefixo = ofs_str_substr(linha, 0, n - 1)
+            r.texto = ofs_str_substr(linha, n - 1, 1)
+            return r
+        }
+        return _sem_casa()
+    }
+
+    // le texto de string com escapes ate a aspa `fim_aspa`; devolve a posicao da aspa de fechamento ou -1
+    vein _fecha_string(s: obsidian, desde: stone, aspa: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge i = desde
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (c == 92 && i + 1 < n && ofs_str_char_at(s, i + 1) != 10) {
+                i = i + 2
+                continue
+            }
+            if (c == aspa) { return i }
+            i++
+        }
+        return -1
+    }
+
+    // DTL_TEXT_ATTR_RE: (?i)^(\s*\[[^\]\r\n]*?\btext\s*=\s*&?#?)("...."|'...'[^\]\r\n]*\]\s*)$
+    vein _re_attr_dtl(linha: obsidian) -> GodotCasa {
+        forge n = ofs_str_len(linha)
+        forge s0 = 0
+        while (s0 < n && _espaco(ofs_str_char_at(linha, s0))) { s0++ }
+        if (s0 >= n || ofs_str_char_at(linha, s0) != 91) { return _sem_casa() }
+        forge q = s0 + 1
+        while (q + 4 <= n) {
+            forge ch = ofs_str_char_at(linha, q)
+            if (ch == 93 || ch == 13 || ch == 10) { return _sem_casa() }
+            if (ofs_str_eq(_minusc(ofs_str_substr(linha, q, 4)), "text") && (q == 0 || !_palavra(ofs_str_char_at(linha, q - 1)))) {
+                forge r = q + 4
+                while (r < n && _espaco(ofs_str_char_at(linha, r))) { r++ }
+                if (r < n && ofs_str_char_at(linha, r) == 61) {
+                    r++
+                    while (r < n && _espaco(ofs_str_char_at(linha, r))) { r++ }
+                    if (r < n && ofs_str_char_at(linha, r) == 38) { r++ }
+                    if (r < n && ofs_str_char_at(linha, r) == 35) { r++ }
+                    if (r < n && (ofs_str_char_at(linha, r) == 34 || ofs_str_char_at(linha, r) == 39)) {
+                        forge aspa = ofs_str_char_at(linha, r)
+                        forge fim_t = _fecha_texto_aspa(linha, r + 1, aspa)
+                        if (fim_t >= 0) {
+                            forge k = fim_t + 1
+                            while (k < n && ofs_str_char_at(linha, k) != 93 && ofs_str_char_at(linha, k) != 13 && ofs_str_char_at(linha, k) != 10) { k++ }
+                            if (k < n && ofs_str_char_at(linha, k) == 93) {
+                                forge depois = k + 1
+                                while (depois < n && _espaco(ofs_str_char_at(linha, depois))) { depois++ }
+                                if (depois == n) {
+                                    forge res: GodotCasa
+                                    res.ok = true
+                                    res.prefixo = ofs_str_substr(linha, 0, r)
+                                    res.texto = ofs_str_substr(linha, r + 1, fim_t - r - 1)
+                                    res.sufixo = ""
+                                    res.extra = ofs_str_substr(linha, r, 1)
+                                    res.extra2 = ofs_str_substr(linha, fim_t, n - fim_t)
+                                    return res
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            q++
+        }
+        return _sem_casa()
+    }
+
+    // fecha a string de atributo (sem escapes, como [^"]*) a partir de `desde`
+    vein _fecha_texto_aspa(s: obsidian, desde: stone, aspa: stone) -> stone {
+        forge i = desde
+        while (i < ofs_str_len(s)) {
+            if (ofs_str_char_at(s, i) == aspa) { return i }
+            i++
+        }
+        return -1
+    }
+
+    // TSCN_TEXT_RE: ^(\s*(text|placeholder_text|tooltip_text|window_title|title)\s*=\s*")((?:\\.|[^"])*)("\s*(?:\r?\n)?)$
+    vein _re_tscn(linha: obsidian) -> GodotCasa {
+        forge n = ofs_str_len(linha)
+        forge s = 0
+        while (s < n && _espaco(ofs_str_char_at(linha, s))) { s++ }
+        forge kws: Array<obsidian> = ["text", "placeholder_text", "tooltip_text", "window_title", "title"]
+        forge k = 0
+        while (k < ofs_array_len(kws)) {
+            forge kw = ofs_array_get(kws, k)
+            if (_comeca(ofs_str_substr(linha, s, n - s), kw)) {
+                forge r = s + ofs_str_len(kw)
+                while (r < n && _espaco(ofs_str_char_at(linha, r))) { r++ }
+                if (r < n && ofs_str_char_at(linha, r) == 61) {
+                    r++
+                    while (r < n && _espaco(ofs_str_char_at(linha, r))) { r++ }
+                    if (r < n && ofs_str_char_at(linha, r) == 34) {
+                        forge fim = _fecha_string(linha, r + 1, 34)
+                        if (fim >= 0 && _so_espaco(linha, fim + 1)) {
+                            forge res: GodotCasa
+                            res.ok = true
+                            res.prefixo = ofs_str_substr(linha, 0, r + 1)
+                            res.texto = ofs_str_substr(linha, r + 1, fim - r - 1)
+                            res.sufixo = ofs_str_substr(linha, fim, n - fim)
+                            res.extra = ""
+                            res.extra2 = ""
+                            return res
+                        }
+                    }
+                }
+                return _sem_casa()
+            }
+            k++
+        }
+        return _sem_casa()
+    }
+
+    // so espacos ate o fim
+    vein _so_espaco(s: obsidian, desde: stone) -> bool {
+        forge i = desde
+        while (i < ofs_str_len(s)) {
+            if (!_espaco(ofs_str_char_at(s, i))) { return false }
+            i++
+        }
+        return true
+    }
+
+    // JSON_TEXT_RE: ^(.*?["'](text|dialog|dialogue|name|text_en|text_pt|text_es)["']\s*:\s*")((?:\\.|[^"])*)(".*)$
+    vein _re_json(linha: obsidian) -> GodotCasa {
+        forge n = ofs_str_len(linha)
+        forge kws: Array<obsidian> = ["text", "dialog", "dialogue", "name", "text_en", "text_pt", "text_es"]
+        forge i = 0
+        while (i < n) {
+            forge a = ofs_str_char_at(linha, i)
+            if (a == 34 || a == 39) {
+                forge k = 0
+                while (k < ofs_array_len(kws)) {
+                    forge kw = ofs_array_get(kws, k)
+                    forge p = i + 1
+                    if (_comeca(ofs_str_substr(linha, p, n - p), kw)) {
+                        p = p + ofs_str_len(kw)
+                        if (p < n && (ofs_str_char_at(linha, p) == 34 || ofs_str_char_at(linha, p) == 39)) {
+                            p++
+                            while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+                            if (p < n && ofs_str_char_at(linha, p) == 58) {
+                                p++
+                                while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+                                if (p < n && ofs_str_char_at(linha, p) == 34) {
+                                    forge fim = _fecha_string(linha, p + 1, 34)
+                                    if (fim >= 0) {
+                                        forge res: GodotCasa
+                                        res.ok = true
+                                        res.prefixo = ofs_str_substr(linha, 0, p + 1)
+                                        res.texto = ofs_str_substr(linha, p + 1, fim - p - 1)
+                                        res.sufixo = ofs_str_substr(linha, fim, n - fim)
+                                        res.extra = ""
+                                        res.extra2 = ""
+                                        return res
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k++
+                }
+            }
+            i++
+        }
+        return _sem_casa()
+    }
+
+    // CFG_TEXT_RE: ^(.*?\b(text|dialog|dialogue|name|string)["']?\s*[=:]\s*")((?:\\.|[^"])*)(".*)$
+    vein _re_cfg(linha: obsidian) -> GodotCasa {
+        forge n = ofs_str_len(linha)
+        forge kws: Array<obsidian> = ["text", "dialog", "dialogue", "name", "string"]
+        forge i = 0
+        while (i < n) {
+            if (i == 0 || !_palavra(ofs_str_char_at(linha, i - 1))) {
+                forge k = 0
+                while (k < ofs_array_len(kws)) {
+                    forge kw = ofs_array_get(kws, k)
+                    if (_comeca(ofs_str_substr(linha, i, n - i), kw)) {
+                        forge p = i + ofs_str_len(kw)
+                        if (p < n && (ofs_str_char_at(linha, p) == 34 || ofs_str_char_at(linha, p) == 39)) { p++ }
+                        while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+                        if (p < n && (ofs_str_char_at(linha, p) == 61 || ofs_str_char_at(linha, p) == 58)) {
+                            p++
+                            while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+                            if (p < n && ofs_str_char_at(linha, p) == 34) {
+                                forge fim = _fecha_string(linha, p + 1, 34)
+                                if (fim >= 0) {
+                                    forge res: GodotCasa
+                                    res.ok = true
+                                    res.prefixo = ofs_str_substr(linha, 0, p + 1)
+                                    res.texto = ofs_str_substr(linha, p + 1, fim - p - 1)
+                                    res.sufixo = ofs_str_substr(linha, fim, n - fim)
+                                    res.extra = ""
+                                    res.extra2 = ""
+                                    return res
+                                }
+                            }
+                        }
+                    }
+                    k++
+                }
+            }
+            i++
+        }
+        return _sem_casa()
+    }
+
+    // STORY_DIALOGUE_RE: ^(\s*"dialogue"\s*:\s*")((?:\\.|[^"])*)(".*)$
+    vein _re_historia(linha: obsidian) -> GodotCasa {
+        forge n = ofs_str_len(linha)
+        forge p = 0
+        while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+        if (!_comeca(ofs_str_substr(linha, p, n - p), "\"dialogue\"")) { return _sem_casa() }
+        p = p + 10
+        while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+        if (p >= n || ofs_str_char_at(linha, p) != 58) { return _sem_casa() }
+        p++
+        while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+        if (p >= n || ofs_str_char_at(linha, p) != 34) { return _sem_casa() }
+        forge fim = _fecha_string(linha, p + 1, 34)
+        if (fim < 0) { return _sem_casa() }
+        forge res: GodotCasa
+        res.ok = true
+        res.prefixo = ofs_str_substr(linha, 0, p + 1)
+        res.texto = ofs_str_substr(linha, p + 1, fim - p - 1)
+        res.sufixo = ofs_str_substr(linha, fim, n - fim)
+        res.extra = ""
+        res.extra2 = ""
+        return res
+    }
+
+    // PO_MSGID_RE / PO_MSGSTR_RE: ^(<kw>\s*")((?:\\.|[^"])*)("\s*)$
+    vein _re_po(linha: obsidian, kw: obsidian) -> GodotCasa {
+        forge n = ofs_str_len(linha)
+        if (!_comeca(linha, kw)) { return _sem_casa() }
+        forge p = ofs_str_len(kw)
+        while (p < n && _espaco(ofs_str_char_at(linha, p))) { p++ }
+        if (p >= n || ofs_str_char_at(linha, p) != 34) { return _sem_casa() }
+        forge fim = _fecha_string(linha, p + 1, 34)
+        if (fim < 0 || !_so_espaco(linha, fim + 1)) { return _sem_casa() }
+        forge res: GodotCasa
+        res.ok = true
+        res.prefixo = ofs_str_substr(linha, 0, p + 1)
+        res.texto = ofs_str_substr(linha, p + 1, fim - p - 1)
+        res.sufixo = ofs_str_substr(linha, fim, n - fim)
+        res.extra = ""
+        res.extra2 = ""
+        return res
+    }
+
+    // PROTECT_RE: \{[^{}\r\n]+\}|\\[A-Za-z]+\[[^\]\r\n]*\]  -> lista de trechos protegidos (ini, fim)
+    vein _protegidos(s: obsidian) -> Array<stone> {
+        forge out: Array<stone> = []
+        forge n = ofs_str_len(s)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            forge fim = -1
+            if (c == 123) {
+                forge j = i + 1
+                while (j < n && ofs_str_char_at(s, j) != 123 && ofs_str_char_at(s, j) != 125 && ofs_str_char_at(s, j) != 13 && ofs_str_char_at(s, j) != 10) { j++ }
+                if (j > i + 1 && j < n && ofs_str_char_at(s, j) == 125) { fim = j + 1 }
+            } else if (c == 92) {
+                forge l = i + 1
+                while (l < n && ((ofs_str_char_at(s, l) >= 65 && ofs_str_char_at(s, l) <= 90) || (ofs_str_char_at(s, l) >= 97 && ofs_str_char_at(s, l) <= 122))) { l++ }
+                if (l > i + 1 && l < n && ofs_str_char_at(s, l) == 91) {
+                    forge m = l + 1
+                    while (m < n && ofs_str_char_at(s, m) != 93 && ofs_str_char_at(s, m) != 13 && ofs_str_char_at(s, m) != 10) { m++ }
+                    if (m < n && ofs_str_char_at(s, m) == 93) { fim = m + 1 }
+                }
+            }
+            if (fim > 0) {
+                ofs_array_push(out, i)
+                ofs_array_push(out, fim)
+                i = fim
+            } else {
+                i++
+            }
+        }
+        return out
+    }
+
+    // PO_KEY_RE: ^[A-Z0-9_]+$
+    vein _chave_po(s: obsidian) -> bool {
+        forge n = ofs_str_len(s)
+        if (n == 0) { return false }
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (!((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95)) { return false }
+            i++
+        }
+        return true
+    }
+
+    // ---------- JSON (sob a trava do json do api) ----------
+
+    // mapa string -> string de um objeto JSON (indice = -1 se nao for objeto)
+    vein _json_mapa(texto: obsidian) -> GodotMapa {
+        forge m: GodotMapa
+        m.chaves = []
+        m.valores = []
+        m.indice = textmap.new()
+        api.preparar()
+        forge lk = api._trava_json()
+        lk.lock()
+        forge raiz = json.parse(texto)
+        if (raiz >= 0 && json.is_obj(raiz)) {
+            forge ks = json.keys(raiz)
+            forge k = 0
+            while (k < ofs_array_len(ks)) {
+                forge v = json.get(raiz, ofs_array_get(ks, k))
+                if (v >= 0 && json.is_str(v)) {
+                    _mapa_poe(m, ofs_array_get(ks, k), json.as_str(v))
+                }
+                k++
+            }
+            json.reset()
+            lk.unlock()
+            return m
+        }
+        json.reset()
+        lk.unlock()
+        m.indice = -1
+        return m
+    }
+
+    vein _mapa_poe(m: GodotMapa, chave: obsidian, valor: obsidian) -> void {
+        if (textmap.has(m.indice, chave)) {
+            ofs_array_set(m.valores, textmap.get(m.indice, chave), valor)
+            return
+        }
+        textmap.set(m.indice, chave, ofs_array_len(m.chaves))
+        ofs_array_push(m.chaves, chave)
+        ofs_array_push(m.valores, valor)
+    }
+
+    vein _mapa_novo() -> GodotMapa {
+        forge m: GodotMapa
+        m.chaves = []
+        m.valores = []
+        m.indice = textmap.new()
+        return m
+    }
+
+    vein _mapa_lookup(m: GodotMapa, chave: obsidian) -> obsidian {
+        if (!textmap.has(m.indice, chave)) { return "" }
+        return ofs_array_get(m.valores, textmap.get(m.indice, chave))
+    }
+
+    // JSON de mapa (chave -> valor) no formato do serde pretty
+    vein _json_texto(s: obsidian) -> obsidian {
+        forge out = "\""
+        forge n = ofs_str_len(s)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (c == 34) { out = out + "\\\"" }
+            else if (c == 92) { out = out + "\\\\" }
+            else if (c == 10) { out = out + "\\n" }
+            else if (c == 13) { out = out + "\\r" }
+            else if (c == 9) { out = out + "\\t" }
+            else if (c < 32) { out = out + "\\u00" + _hex2(c) }
+            else { out = out + ofs_str_substr(s, i, 1) }
+            i++
+        }
+        return out + "\""
+    }
+
+    vein _hex2(c: stone) -> obsidian {
+        forge d = "0123456789abcdef"
+        return ofs_str_substr(d, c / 16, 1) + ofs_str_substr(d, c % 16, 1)
+    }
+
+    vein _json_mapa_texto(m: GodotMapa) -> obsidian {
+        if (ofs_array_len(m.chaves) == 0) { return "{}" }
+        forge out = "{\n"
+        forge k = 0
+        while (k < ofs_array_len(m.chaves)) {
+            if (k > 0) { out = out + ",\n" }
+            out = out + "  " + _json_texto(ofs_array_get(m.chaves, k)) + ": " + _json_texto(ofs_array_get(m.valores, k))
+            k++
+        }
+        return out + "\n}"
+    }
+
+    // message_ids: chave -> lista de ids (formato novo) ou chave -> texto (formato antigo)
+    vein _json_ids(texto: obsidian) -> GodotIds {
+        forge g: GodotIds
+        g.chaves = []
+        g.listas = []
+        g.indice = textmap.new()
+        api.preparar()
+        forge lk = api._trava_json()
+        lk.lock()
+        forge raiz = json.parse(texto)
+        if (raiz >= 0 && json.is_obj(raiz)) {
+            forge ks = json.keys(raiz)
+            forge k = 0
+            while (k < ofs_array_len(ks)) {
+                forge chave = ofs_array_get(ks, k)
+                forge v = json.get(raiz, chave)
+                forge lista: Array<obsidian> = []
+                if (v >= 0 && json.is_arr(v)) {
+                    forge j = 0
+                    while (j < json.len(v)) {
+                        forge item = json.at(v, j)
+                        if (item >= 0 && json.is_str(item)) { ofs_array_push(lista, json.as_str(item)) }
+                        j++
+                    }
+                } else if (v >= 0 && json.is_str(v)) {
+                    ofs_array_push(lista, json.as_str(v))
+                }
+                _ids_poe(g, chave, lista)
+                k++
+            }
+        }
+        json.reset()
+        lk.unlock()
+        return g
+    }
+
+    vein _ids_poe(g: GodotIds, chave: obsidian, lista: Array<obsidian>) -> void {
+        textmap.set(g.indice, chave, ofs_array_len(g.chaves))
+        ofs_array_push(g.chaves, chave)
+        ofs_array_push(g.listas, lista)
+    }
+
+    vein _ids_de(g: GodotIds, chave: obsidian) -> Array<obsidian> {
+        forge vazio: Array<obsidian> = []
+        if (!textmap.has(g.indice, chave)) { return vazio }
+        return ofs_array_get(g.listas, textmap.get(g.indice, chave))
+    }
+
+    // message_ids gravado no formato do serde (chave -> lista)
+    vein _json_ids_texto(g: GodotIds) -> obsidian {
+        if (ofs_array_len(g.chaves) == 0) { return "{}" }
+        forge out = "{\n"
+        forge k = 0
+        while (k < ofs_array_len(g.chaves)) {
+            if (k > 0) { out = out + ",\n" }
+            forge lista = ofs_array_get(g.listas, k)
+            out = out + "  " + _json_texto(ofs_array_get(g.chaves, k)) + ": "
+            if (ofs_array_len(lista) == 0) {
+                out = out + "[]"
+            } else {
+                out = out + "[\n"
+                forge j = 0
+                while (j < ofs_array_len(lista)) {
+                    if (j > 0) { out = out + ",\n" }
+                    out = out + "    " + _json_texto(ofs_array_get(lista, j))
+                    j++
+                }
+                out = out + "\n  ]"
+            }
+            k++
+        }
+        return out + "\n}"
+    }
+
+    // ---------- PO ----------
+
+    // valor entre aspas de uma linha PO (serde_json::from_str::<String>), ok = false se falhar
+    vein _po_valor(linha: obsidian) -> GodotCasa {
+        forge q = _find(linha, "\"", 0)
+        forge r: GodotCasa
+        r.ok = false
+        r.texto = ""
+        r.prefixo = ""
+        r.sufixo = ""
+        r.extra = ""
+        r.extra2 = ""
+        if (q < 0) { return r }
+        api.preparar()
+        forge lk = api._trava_json()
+        lk.lock()
+        forge raiz = json.parse(ofs_str_substr(linha, q, ofs_str_len(linha) - q))
+        if (raiz >= 0 && json.is_str(raiz)) {
+            r.ok = true
+            r.texto = json.as_str(raiz)
+        }
+        json.reset()
+        lk.unlock()
+        return r
+    }
+
+    // parse_po_catalog: pares (msgid, msgstr) com msgid nao vazio, multilinha
+    vein parse_po_catalog(conteudo: obsidian) -> GodotPares {
+        forge ids: Array<obsidian> = []
+        forge strs: Array<obsidian> = []
+        forge msgid = ""
+        forge msgstr = ""
+        forge campo = 0
+        forge linhas = _linhas(conteudo)
+        forge k = 0
+        while (k <= ofs_array_len(linhas)) {
+            forge bruto = ""
+            if (k < ofs_array_len(linhas)) { bruto = ofs_array_get(linhas, k) }
+            forge l = _aparar(bruto)
+            if (_comeca(l, "msgid ")) {
+                _po_flush(ids, strs, msgid, msgstr, true)
+                msgid = ""
+                msgstr = ""
+                forge v = _po_valor(l)
+                if (v.ok) { msgid = v.texto }
+                campo = 1
+            } else if (_comeca(l, "msgstr ")) {
+                forge v2 = _po_valor(l)
+                msgstr = ""
+                if (v2.ok) { msgstr = v2.texto }
+                campo = 2
+            } else if (_comeca(l, "\"")) {
+                forge v3 = _po_valor(l)
+                if (v3.ok) {
+                    if (campo == 1) { msgid = msgid + v3.texto }
+                    if (campo == 2) { msgstr = msgstr + v3.texto }
+                }
+            } else if (ofs_str_len(l) == 0) {
+                _po_flush(ids, strs, msgid, msgstr, false)
+                msgid = ""
+                msgstr = ""
+                campo = 0
+            }
+            k++
+        }
+        forge g: GodotPares
+        g.chaves = ids
+        g.listas = strs
+        return g
+    }
+
+    // so grava o par quando o msgid nao e vazio (como flush do Rust)
+    vein _po_flush(ids: Array<obsidian>, strs: Array<obsidian>, msgid: obsidian, msgstr: obsidian, _antes: bool) -> void {
+        if (ofs_str_len(msgid) > 0) {
+            ofs_array_push(ids, msgid)
+            ofs_array_push(strs, msgstr)
+        }
+    }
+
+    // ---------- nomes de tr() e texto binario ----------
+
+    vein humanize_tr_key(chave: obsidian) -> obsidian {
+        forge prefixos: Array<obsidian> = ["MAIN_MENU_", "PAUSE_MENU_", "HOTMENU_", "MODIFIERS_", "ACHIEVEMENT_", "COLLECTABLE_", "POWER_UP_", "LEVEL_EDITOR_", "LEVEL_CREATOR_", "LEVEL_SELECT_", "CUTSCENE_", "SCENE_VIEWER_", "PROJECT_SETTINGS_", "FILE_DROP_IMAGE_", "DIFFICULTY_MENU_", "DIFFICULTY_", "GAMEPLAY_", "CONTROLS_", "WARNING_SCREEN_", "SPLASH_SCREEN_", "CHARACTER_", "CREATE_CUTSCENE_", "MODPACK_", "MODS_", "AUDIO_", "VIDEO_", "TOYS_", "PHOTO_", "OUTFIT_", "LEVEL_", "MENU_", "GAME_", "SHOP_", "UI_", "EXTRAS_", "CREDITS_", "SCORE_", "FAIL_", "HOTKEY_", "MUSIC_", "DLC_", "FLAG_", "DIFF_", "PAUSE_", "LOADING_", "CALIBRATION_", "SETTINGS_", "OPTIONS_", "LANGUAGE_", "LOCALE_", "GAME_OVER_", "RESULT_", "RESULTS_", "WIN_", "LOSE_", "DEATH_", "STAGE_", "BOSS_", "ENEMY_", "ITEM_", "SKILL_", "SPELL_"]
+        forge s = chave
+        forge k = 0
+        while (k < ofs_array_len(prefixos)) {
+            forge p = ofs_array_get(prefixos, k)
+            if (_comeca(s, p) && ofs_str_len(s) > ofs_str_len(p)) {
+                s = ofs_str_substr(s, ofs_str_len(p), ofs_str_len(s) - ofs_str_len(p))
+                break
+            }
+            k++
+        }
+        forge b = strbuf.create(ofs_str_len(s) + 4)
+        forge maiusc_prox = true
+        forge i = 0
+        while (i < ofs_str_len(s)) {
+            forge c = ofs_str_char_at(s, i)
+            if (c == 95) {
+                strbuf.append_char(b, 32)
+                maiusc_prox = true
+            } else if (maiusc_prox) {
+                if (c >= 97 && c <= 122) { c = c - 32 }
+                strbuf.append_char(b, c)
+                maiusc_prox = false
+            } else {
+                if (c >= 65 && c <= 90) { c = c + 32 }
+                strbuf.append_char(b, c)
+            }
+            i++
+        }
+        forge out = _aparar(strbuf.to_obsidian(b))
+        strbuf.release(b)
+        if (ofs_str_len(out) == 0) { return chave }
+        return out
+    }
+
+    // filtro de texto visivel dentro de .scn/.res (extract_dialogue_strings_from_resource)
+    vein _util_texto(bruto: obsidian) -> bool {
+        forge v = _aparar(bruto)
+        if (ofs_str_len(v) < 2 || ofs_str_len(v) > 4096) { return false }
+        if (_comeca(v, "res://") || _comeca(v, "uid://") || _comeca(v, "local://") || ofs_str_contains(v, "metadata/")) { return false }
+        if (_comeca(v, "NodePath(") || _comeca(v, "Vector") || _comeca(v, "Transform") || _comeca(v, "Color(")) { return false }
+        forge internos: Array<obsidian> = ["RSRC", "Resource", "GDScript", "Script", "resource_local_to_scene", "resource_name", "script", "input", "responses", "next_dialogue_set", "ShopDialogueOptionData", "ShopDialogueSetData", "ShopDialogueData", "Node", "Node2D", "Control", "CanvasLayer", "MarginContainer", "HBoxContainer", "VBoxContainer", "GridContainer", "PackedScene", "Texture2D", "Font", "Theme", "StyleBox", "anchor_left", "anchor_right", "anchor_top", "anchor_bottom", "offset_left", "offset_right", "offset_top", "offset_bottom", "texture_filter", "texture_repeat", "stretch_mode"]
+        if (_indice_lista(internos, v) >= 0) { return false }
+        if (!_tem_letra(v)) { return false }
+        // so identificador (letras, digitos, _ . / -)?
+        forge k = 0
+        forge so_id = true
+        while (k < ofs_str_len(v)) {
+            forge c = ofs_str_char_at(v, k)
+            if (!(_palavra(c) && c < 128) && c != 46 && c != 47 && c != 45) { so_id = false; break }
+            k++
+        }
+        if (so_id) { return false }
+        forge tem_pont = false
+        k = 0
+        while (k < ofs_str_len(v)) {
+            forge d = ofs_str_char_at(v, k)
+            if (d == 32 || d == 33 || d == 63 || d == 44 || d == 58 || d == 39 || d == 34 || d == 40 || d == 41 || d == 91 || d == 93 || d == 37 || d == 38) { tem_pont = true }
+            k++
+        }
+        forge titulo = ofs_str_len(v) <= 28 && ofs_str_char_at(v, 0) >= 65 && ofs_str_char_at(v, 0) <= 90
+        return tem_pont || titulo
+    }
+
+    vein _indice_lista(lista: Array<obsidian>, item: obsidian) -> stone {
+        forge k = 0
+        while (k < ofs_array_len(lista)) {
+            if (ofs_str_eq(ofs_array_get(lista, k), item)) { return k }
+            k++
+        }
+        return -1
+    }
+
+    // le `n` bytes do endereco como texto (para no NUL)
+    vein _texto_de_addr(a: stone, n: stone) -> obsidian {
+        forge b = strbuf.create(n + 4)
+        forge i = 0
+        while (i < n) {
+            forge c = godot_pck._byte(a, i)
+            if (c == 0) { break }
+            strbuf.append_char(b, c)
+            i++
+        }
+        forge out = strbuf.to_obsidian(b)
+        strbuf.release(b)
+        return out
+    }
+
+    // tr-keys ALL_CAPS_SNAKE dentro de um blob binario (extract_tr_keys_from_binary)
+    vein _tr_keys_bin(a: stone, n: stone) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge vistos = textmap.new()
+        forge ini = -1
+        forge i = 0
+        while (i <= n) {
+            forge c = 0
+            if (i < n) { c = godot_pck._byte(a, i) }
+            forge ok = (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+            if (ok && i < n) {
+                if (ini < 0) { ini = i }
+            } else if (ini >= 0) {
+                forge tam = i - ini
+                if (tam >= 5 && tam <= 64) {
+                    forge s = _texto_de_addr(a + ini, tam)
+                    if (_indice_lista_nada(s) && _contem_sublinhado(s)) {
+                        if (!textmap.has(vistos, s)) {
+                            textmap.set(vistos, s, 1)
+                            ofs_array_push(out, s)
+                        }
+                    }
+                }
+                ini = -1
+            }
+            i++
+        }
+        return out
+    }
+
+    vein _indice_lista_nada(s: obsidian) -> bool {
+        return _chave_po(s)
+    }
+
+    vein _contem_sublinhado(s: obsidian) -> bool {
+        return ofs_str_contains(s, "_")
+    }
+
+    // textos visiveis (ASCII imprimivel) em .scn/.res (extract_dialogue_strings_from_resource)
+    vein _dialogos_bin(a: stone, n: stone) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge ini = -1
+        forge i = 0
+        while (i <= n) {
+            forge c = 0
+            if (i < n) { c = godot_pck._byte(a, i) }
+            if (i < n && c >= 32 && c <= 126) {
+                if (ini < 0) { ini = i }
+            } else if (ini >= 0) {
+                forge v = _texto_de_addr(a + ini, i - ini)
+                if (_util_texto(v)) { ofs_array_push(out, _aparar(v)) }
+                ini = -1
+            }
+            i++
+        }
+        return out
+    }
+
+    // ---------- leitura de entradas do PCK ----------
+
+    // bytes de uma entrada do pck (buffer cru), 0 se falhar
+    vein _ler_entrada(pck: obsidian, offset: stone, tamanho: stone) -> stone {
+        forge fd = xen_open(pck, 0)
+        if (fd < 0) { return 0 }
+        xen_seek(fd, offset, 0)
+        forge buf = godot_pck._ler(fd, tamanho)
+        xen_close(fd)
+        return buf
+    }
+
+    vein _texto_entrada(pck: obsidian, offset: stone, tamanho: stone) -> obsidian {
+        forge buf = _ler_entrada(pck, offset, tamanho)
+        if (buf == 0) { return "" }
+        return _texto_de_addr(buf, tamanho)
+    }
+
+    // grava a entrada num arquivo (binario fiel)
+    vein _copia_entrada(pck: obsidian, offset: stone, tamanho: stone, destino: obsidian) -> bool {
+        forge buf = _ler_entrada(pck, offset, tamanho)
+        if (buf == 0) { return false }
+        forge fd = xen_open(destino, 1)
+        if (fd < 0) { return false }
+        godot_pck._xwrite(fd, buf, tamanho)
+        xen_close(fd)
+        return true
+    }
+
+    // ---------- Godot headless: catalogo nativo e compilador ----------
+
+    vein _godot_script_dump() -> obsidian {
+        return "extends SceneTree\nfunc _init():\n\tvar translation = ResourceLoader.load(\"res://locale.translation\")\n\tif translation == null:\n\t\tquit(1)\n\t\treturn\n\tvar catalog = {}\n\tfor message_id in translation.get_message_list():\n\t\tcatalog[message_id] = translation.get_message(message_id)\n\tvar output = FileAccess.open(\"res://catalog.json\", FileAccess.WRITE)\n\toutput.store_string(JSON.stringify(catalog))\n\toutput.close()\n\tquit()\n"
+    }
+
+    vein _godot_script_build() -> obsidian {
+        return "extends SceneTree\nfunc _init():\n\tvar translation = load(\"res://locale.po\")\n\tif translation == null:\n\t\tpush_error(\"Could not import locale.po\")\n\t\tquit(1)\n\t\treturn\n\tvar error = ResourceSaver.save(translation, \"res://locale.translation\")\n\tquit(error)\n"
+    }
+
+    vein _temp_dir(prefixo: obsidian) -> obsidian {
+        forge dir = fs.temp_dir(prefixo)
+        if (ofs_str_len(dir) == 0) { throw "não foi possível criar pasta temporária" }
+        return dir
+    }
+
+    // le o catalogo .translation (dump via Godot). throw com a mensagem do Rust.
+    vein _dump_nativo(arquivo_translation: obsidian) -> GodotMapa {
+        forge work = _temp_dir("tbx-godot-catalog")
+        fs.write(work + "/project.godot", "[application]\nconfig/name=\"TBX Catalog Reader\"\n")
+        paths.copia_arquivo(arquivo_translation, work + "/locale.translation")
+        fs.write(work + "/dump_translation.gd", _godot_script_dump())
+        forge r = process.run("godot", ["--headless", "--path", work, "--script", "res://dump_translation.gd"])
+        if (r.exit_code != 0) {
+            paths.remover_pasta(work)
+            throw "Godot não conseguiu abrir o catálogo nativo: " + r.stderr
+        }
+        forge json_texto = fs.read(work + "/catalog.json")
+        forge m = _json_mapa(json_texto)
+        paths.remover_pasta(work)
+        if (m.indice < 0 || ofs_array_len(m.chaves) == 0) {
+            throw "OptimizedTranslation não expõe sua lista de IDs; usando PO e recursos de diálogo do jogo"
+        }
+        return m
+    }
+
+    // escapa para o PO (po_escape)
+    vein _po_escape(v: obsidian) -> obsidian {
+        forge t = _replace_todos(v, "\\", "\\\\")
+        t = _replace_todos(t, "\"", "\\\"")
+        return _replace_todos(t, "\n", "\\n")
+    }
+
+    // compila mapa -> .translation (caminho do arquivo gerado); throw se o Godot falhar
+    vein compile_native_translation(chaves: Array<obsidian>, valores: Array<obsidian>, locale: obsidian) -> obsidian {
+        forge work = _temp_dir("tbx-godot-locale")
+        fs.write(work + "/project.godot", "[application]\nconfig/name=\"TBX Translation Builder\"\n")
+        forge po = "msgid \"\"\nmsgstr \"\"\n\"Content-Type: text/plain; charset=UTF-8\\n\"\n\"Language: " + locale + "\\n\"\n\n"
+        forge k = 0
+        while (k < ofs_array_len(chaves)) {
+            forge origem = ofs_array_get(chaves, k)
+            forge traduzido = ofs_array_get(valores, k)
+            if (ofs_str_len(_aparar(origem)) > 0 && ofs_str_len(_aparar(traduzido)) > 0) {
+                po = po + "msgid \"" + _po_escape(origem) + "\"\nmsgstr \"" + _po_escape(traduzido) + "\"\n\n"
+            }
+            k++
+        }
+        fs.write(work + "/locale.po", po)
+        fs.write(work + "/build_translation.gd", _godot_script_build())
+        forge imp = process.run("godot", ["--headless", "--editor", "--path", work, "--import"])
+        if (imp.exit_code != 0) {
+            paths.remover_pasta(work)
+            throw "Godot não conseguiu importar o PO: " + imp.stderr
+        }
+        forge bld = process.run("godot", ["--headless", "--path", work, "--script", "res://build_translation.gd"])
+        if (bld.exit_code != 0) {
+            paths.remover_pasta(work)
+            throw "Godot não conseguiu gerar .translation: " + bld.stderr
+        }
+        forge saida_dir = _temp_dir("tbx-godot-out")
+        forge saida = saida_dir + "/locale.translation"
+        paths.copia_arquivo(work + "/locale.translation", saida)
+        paths.remover_pasta(work)
+        return saida
+    }
+
+    // ---------- localizacao, locales e versao ----------
+
+    vein locate_pck(exe_path: obsidian) -> obsidian {
+        if (!paths.existe(exe_path)) { throw "Arquivo PCK ou Executável não encontrado." }
+        if (ofs_str_eq(_ext_min(exe_path), "pck")) { return exe_path }
+        forge ext_pck = _troca_ext(exe_path, "pck")
+        if (paths.eh_arquivo(ext_pck)) { return ext_pck }
+        forge direto = exe_path + ".pck"
+        if (paths.eh_arquivo(direto)) { return direto }
+        if (paths.eh_arquivo(exe_path)) { return exe_path }
+        if (paths.pasta_existe(exe_path)) {
+            forge nomes = paths.listar(exe_path)
+            forge k = 0
+            while (k < ofs_array_len(nomes)) {
+                forge p = exe_path + "/" + ofs_array_get(nomes, k)
+                if (paths.eh_arquivo(p) && ofs_str_eq(_ext_min(p), "pck")) { return p }
+                k++
+            }
+        }
+        return exe_path
+    }
+
+    // locales nativos (locale.<codigo>.translation) do pck
+    vein detect_native_locales(game_path: obsidian) -> GodotLocales {
+        forge loc: GodotLocales
+        loc.caminhos = []
+        loc.codigos = []
+        forge pck = locate_pck(game_path)
+        forge arq = godot_pck.read_pck_header(pck)
+        forge k = 0
+        while (k < ofs_array_len(arq.files)) {
+            forge e = ofs_array_get(arq.files, k)
+            forge nome = _nome_base(e.path)
+            if (_comeca(nome, "locale.") && _termina(nome, ".translation") && ofs_str_len(nome) > 7 + 12) {
+                forge cod = ofs_str_substr(nome, 7, ofs_str_len(nome) - 7 - 12)
+                ofs_array_push(loc.codigos, cod)
+                ofs_array_push(loc.caminhos, e.path)
+            }
+            k++
+        }
+        sort.obsidians(loc.codigos)
+        forge unicos: Array<obsidian> = []
+        k = 0
+        while (k < ofs_array_len(loc.codigos)) {
+            forge c = ofs_array_get(loc.codigos, k)
+            if (ofs_array_len(unicos) == 0 || !ofs_str_eq(ofs_array_get(unicos, ofs_array_len(unicos) - 1), c)) { ofs_array_push(unicos, c) }
+            k++
+        }
+        loc.codigos = unicos
+        return loc
+    }
+
+    // pasta de saida: TBX_Workspace_Godot_<nome seguro>
+    vein output_folder(executable: obsidian, translation_folder: obsidian, target_lang_name: obsidian) -> obsidian {
+        forge nome = _aparar(translation_folder)
+        if (ofs_str_len(nome) == 0) { nome = target_lang_name }
+        return paths.pai(executable) + "/TBX_Workspace_Godot_" + _replace_todos(_replace_todos(nome, "/", "_"), "\\", "_")
+    }
+
+    // versao do Godot do jogo: (major, "M.m-canal")
+    vein _versao_godot(exe_path: obsidian, format_version: stone) -> GodotVersao {
+        forge v: GodotVersao
+        forge r = process.run("grep", ["-a", "-o", "-m", "1", "Godot Engine v[A-Za-z0-9.-]*", exe_path])
+        if (r.exit_code == 0 && ofs_str_contains(r.stdout, "Godot Engine v")) {
+            forge out = _aparar(r.stdout)
+            forge rest = ofs_str_substr(out, _find(out, "Godot Engine v", 0) + 14, ofs_str_len(out) - _find(out, "Godot Engine v", 0) - 14)
+            forge partes: Array<obsidian> = []
+            forge ini = 0
+            forge i = 0
+            while (i <= ofs_str_len(rest)) {
+                if (i == ofs_str_len(rest) || ofs_str_char_at(rest, i) == 46) {
+                    ofs_array_push(partes, ofs_str_substr(rest, ini, i - ini))
+                    ini = i + 1
+                }
+                i++
+            }
+            if (ofs_array_len(partes) >= 2) {
+                forge maior = ofs_obsidian_to_stone(ofs_array_get(partes, 0))
+                forge canal = "stable"
+                if (ofs_array_len(partes) > 2) { canal = ofs_array_get(partes, 2) }
+                v.major = maior
+                v.versao = ofs_stone_to_obsidian(maior) + "." + ofs_array_get(partes, 1) + "-" + canal
+                return v
+            }
+        }
+        forge major = 3
+        if (format_version > 1) { major = 4 }
+        v.major = major
+        v.versao = ofs_stone_to_obsidian(major) + ".0-stable"
+        return v
+    }
+
+    // binario do Godot da versao (cache ~/.cache/tbx-translator/godot/<versao>), baixa se faltar
+    vein ensure_godot_binary(versao: obsidian, motor: stone) -> obsidian {
+        forge raiz_cache = env.get("XDG_CACHE_HOME")
+        if (ofs_str_len(raiz_cache) == 0) { raiz_cache = env.get("HOME") + "/.cache" }
+        forge base = raiz_cache + "/tbx-translator/godot/" + versao
+        forge nome_bin = "Godot_v" + versao + "_linux.x86_64"
+        forge bin = base + "/" + nome_bin
+        if (paths.existe(bin)) { return bin }
+        paths.criar_pasta(base)
+        tarefas.log(motor, "[Info] Baixando Godot " + versao + " (~70MB, uma vez)...")
+        forge zip_nome = nome_bin + ".zip"
+        forge url = "https://github.com/godotengine/godot/releases/download/" + versao + "/" + zip_nome
+        forge zip_path = base + "/godot.zip"
+        forge c = process.run("curl", ["-L", "-f", "-sS", "-o", zip_path, url])
+        if (c.exit_code != 0) { throw "Falha ao baixar Godot de " + url }
+        if (!zip.open(zip_path)) { throw "Falha ao extrair Godot zip: " + zip.last_error }
+        forge n_extraidos = zip.extract_all(base)
+        forge erro_zip = zip.last_error
+        zip.close()
+        paths.remover_arquivo(zip_path)
+        if (n_extraidos < 0) { throw "Falha ao extrair Godot zip: " + erro_zip }
+        fs.set_executable(bin)
+        if (!paths.existe(bin)) { throw "Binario Godot nao encontrado apos extracao: " + bin }
+        tarefas.log(motor, "[OK] Godot " + versao + " pronto em " + base)
+        return bin
+    }
+
+    // ---------- listas paralelas de arquivos modificados ----------
+
+    // grava/troca o arquivo modificado do caminho res (HashMap::insert)
+    vein _mod_poe(res_l: Array<obsidian>, file_l: Array<obsidian>, res: obsidian, arquivo: obsidian) -> void {
+        forge k = _indice_lista(res_l, res)
+        if (k >= 0) {
+            ofs_array_set(file_l, k, arquivo)
+            return
+        }
+        ofs_array_push(res_l, res)
+        ofs_array_push(file_l, arquivo)
+    }
+
+    // nome seguro para staging (res:// removido, "/" vira "__")
+    vein _nome_staging(res: obsidian) -> obsidian {
+        return _replace_todos(_sem_res(res), "/", "__")
+    }
+
+    vein _sem_res(res: obsidian) -> obsidian {
+        forge t = res
+        if (_comeca(t, "res://")) { t = ofs_str_substr(t, 6, ofs_str_len(t) - 6) }
+        return t
+    }
+
+    // ---------- patcher headless (run_godot_headless_patcher) ----------
+
+    vein _patcher_gd(godot4: bool, saida: obsidian, json_path: obsidian, arquivos: Array<obsidian>) -> obsidian {
+        forge l: Array<obsidian> = []
+        ofs_array_push(l, "extends SceneTree")
+        ofs_array_push(l, "")
+        ofs_array_push(l, "func _init():")
+        ofs_array_push(l, "    var out_dir = \"" + _replace_todos(saida, "\\", "/") + "\"")
+        ofs_array_push(l, "    var json_path = \"" + _replace_todos(json_path, "\\", "/") + "\"")
+        if (godot4) {
+            ofs_array_push(l, "    var file = FileAccess.open(json_path, FileAccess.READ)")
+            ofs_array_push(l, "    if file == null: quit(1); return")
+            ofs_array_push(l, "    var json = JSON.new()")
+            ofs_array_push(l, "    json.parse(file.get_as_text())")
+            ofs_array_push(l, "    var map = json.data")
+        } else {
+            ofs_array_push(l, "    var file = File.new()")
+            ofs_array_push(l, "    if file.open(json_path, File.READ) != OK: quit(1); return")
+            ofs_array_push(l, "    var p = JSON.parse(file.get_as_text())")
+            ofs_array_push(l, "    var map = p.result")
+        }
+        ofs_array_push(l, "    var files = [")
+        forge k = 0
+        while (k < ofs_array_len(arquivos)) {
+            ofs_array_push(l, "        \"" + ofs_array_get(arquivos, k) + "\",")
+            k++
+        }
+        ofs_array_push(l, "    ]")
+        ofs_array_push(l, "    for res_path in files:")
+        ofs_array_push(l, "        var res = ResourceLoader.load(res_path)")
+        ofs_array_push(l, "        if res != null:")
+        ofs_array_push(l, "            var modified = false")
+        ofs_array_push(l, "            for prop in res.get_property_list():")
+        ofs_array_push(l, "                if prop.type == TYPE_STRING:")
+        ofs_array_push(l, "                    var val = res.get(prop.name)")
+        ofs_array_push(l, "                    if typeof(val) == TYPE_STRING and map.has(val):")
+        ofs_array_push(l, "                        res.set(prop.name, map[val])")
+        ofs_array_push(l, "                        modified = true")
+        ofs_array_push(l, "            if modified:")
+        ofs_array_push(l, "                var rel = res_path.trim_prefix(\"res://\")")
+        ofs_array_push(l, "                var dest = out_dir + \"/\" + rel")
+        if (godot4) {
+            ofs_array_push(l, "                DirAccess.make_dir_recursive_absolute(dest.get_base_dir())")
+            ofs_array_push(l, "                ResourceSaver.save(res, dest)")
+        } else {
+            ofs_array_push(l, "                var dir = Directory.new()")
+            ofs_array_push(l, "                dir.make_dir_recursive(dest.get_base_dir())")
+            ofs_array_push(l, "                ResourceSaver.save(dest, res)")
+        }
+        ofs_array_push(l, "    OS.kill(OS.get_process_id())")
+        return _junta(l, "\n") + "\n"
+    }
+
+    vein _junta(l: Array<obsidian>, sep: obsidian) -> obsidian {
+        forge out = ""
+        forge k = 0
+        while (k < ofs_array_len(l)) {
+            if (k > 0) { out = out + sep }
+            out = out + ofs_array_get(l, k)
+            k++
+        }
+        return out
+    }
+
+    vein run_godot_headless_patcher(exe_path: obsidian, translation_json: obsidian, format_version: stone, caminhos_pck: Array<obsidian>, mod_res: Array<obsidian>, mod_file: Array<obsidian>, mod_dir: obsidian, motor: stone) -> void {
+        forge parent = paths.pai(exe_path)
+        forge temp = parent + "/tbx_temp_patch"
+        paths.criar_pasta(temp)
+        forge patcher = temp + "/tbx_patcher.gd"
+        forge v = _versao_godot(exe_path, format_version)
+        forge godot4 = v.major >= 4
+        forge a_corrigir: Array<obsidian> = []
+        forge k = 0
+        while (k < ofs_array_len(caminhos_pck)) {
+            forge l = _minusc(ofs_array_get(caminhos_pck, k))
+            if (_termina(l, ".res") || _termina(l, ".tres") || _termina(l, ".gdc")) { ofs_array_push(a_corrigir, ofs_array_get(caminhos_pck, k)) }
+            k++
+        }
+        if (ofs_array_len(a_corrigir) == 0) { return }
+
+        fs.write(patcher, _patcher_gd(godot4, temp, translation_json, a_corrigir))
+        tarefas.log(motor, "Rodando injeção headless Godot para arquivos binários...")
+        tarefas.log(motor, "Detectado Godot " + ofs_stone_to_obsidian(v.major) + " (" + v.versao + ") — executando injeção headless...")
+        forge bin = ""
+        tremor {
+            bin = ensure_godot_binary(v.versao, motor)
+        } catch (e: obsidian) {
+            throw "ensure_godot_binary: " + e
+        }
+        tarefas.log(motor, "[Info] Usando Godot nativo em " + bin)
+        forge arg = "--no-window"
+        if (godot4) { arg = "--headless" }
+        forge cmd = "cd " + paths.aspas(parent) + " && timeout 300 " + paths.aspas(bin) + " " + arg + " --main-pack " + paths.aspas(exe_path) + " -s " + paths.aspas(patcher)
+        forge r = process.run("sh", ["-c", cmd])
+        if (r.exit_code == 124) {
+            tarefas.log(motor, "[Aviso] Injeção headless excedeu 300s (wine iniciando prefixo ou jogo abrindo janela). Arquivos .res binários NÃO foram modificados — apenas texto puro (.cfg/.dtl/.po) será injetado.")
+            paths.remover_pasta(temp)
+            return
+        }
+        if (r.exit_code != 0) {
+            forge primeiras = _linhas(r.stderr)
+            forge juntas = ""
+            k = 0
+            while (k < ofs_array_len(primeiras) && k < 3) {
+                if (k > 0) { juntas = juntas + " | " }
+                juntas = juntas + ofs_array_get(primeiras, k)
+                k++
+            }
+            tarefas.log(motor, "[Aviso] Headless retornou codigo " + ofs_stone_to_obsidian(r.exit_code) + ": " + juntas)
+        }
+        forge modificados = 0
+        k = 0
+        while (k < ofs_array_len(a_corrigir)) {
+            forge f = ofs_array_get(a_corrigir, k)
+            forge patched = temp + "/" + _sem_res(f)
+            if (paths.eh_arquivo(patched)) {
+                forge destino = mod_dir + "/" + _nome_staging(f)
+                paths.copia_arquivo(patched, destino)
+                _mod_poe(mod_res, mod_file, f, destino)
+                modificados++
+            }
+            k++
+        }
+        tarefas.log(motor, ofs_stone_to_obsidian(modificados) + " arquivos binários modificados nativamente.")
+        paths.remover_pasta(temp)
+    }
+
+    // ---------- injecao do autoload e embutir (gdre_tools) ----------
+
+    // project.binary do pck -> texto -> bin (sem alterar as configuracoes, como o Rust
+    // que edita o texto em memoria e nunca o grava de volta: ver relatorio)
+    vein install_locale_menu_autoload(game_path: obsidian, pck_path: obsidian, tag: obsidian, target_label: obsidian, staging: obsidian, psrc: Array<obsidian>, pdst: Array<obsidian>, motor: stone) -> bool {
+        forge arq = godot_pck.read_pck_header(pck_path)
+        forge k = 0
+        forge achou = -1
+        while (k < ofs_array_len(arq.files)) {
+            if (ofs_str_eq(ofs_array_get(arq.files, k).path, "project.binary")) { achou = k; break }
+            k++
+        }
+        if (achou < 0) { return false }
+        forge e = ofs_array_get(arq.files, achou)
+        forge bin_local = staging + "/project.binary"
+        if (!_copia_entrada(pck_path, e.offset, e.size, bin_local)) { throw "PCK: falha ao ler project.binary" }
+        forge out_txt = ""
+        tremor {
+            out_txt = gdre_tools.bin_to_txt(bin_local)
+        } catch (err: obsidian) {
+            throw "bin_to_txt falhou: " + err
+        }
+        // edita o project.godot em texto e GRAVA antes do txt_to_bin (o Rust editava a
+        // copia em memoria e convertia o arquivo original: o seletor nunca entrava)
+        forge texto = fs.read(out_txt)
+        texto = _projeto_com_autoload(texto, tag)
+        fs.write(out_txt, texto)
+        forge gd_src = paths.junto("TBX_Injector/godot/tbx_locale_menu.gd")
+        if (!paths.eh_arquivo(gd_src)) { throw "Template do autoload ausente em " + gd_src }
+        forge tbx_locale = _replace_todos(tag, "-", "_")
+        forge conteudo = fs.read(gd_src)
+        conteudo = _replace_todos(conteudo, "__TBX_TARGET_LOCALE__", _escapa_gd(tbx_locale))
+        conteudo = _replace_todos(conteudo, "__TBX_TARGET_LABEL__", _escapa_gd(target_label))
+        forge staged_gd = staging + "/tbx_locale_menu.gd"
+        fs.write(staged_gd, conteudo)
+        ofs_array_push(psrc, staged_gd)
+        ofs_array_push(pdst, "res://tbx/tbx_locale_menu.gd")
+
+        forge out_bin = ""
+        tremor {
+            out_bin = gdre_tools.txt_to_bin(out_txt)
+        } catch (err2: obsidian) {
+            throw "txt_to_bin falhou: " + err2
+        }
+        forge staged_bin = staging + "/project.patched.binary"
+        paths.copia_arquivo(out_bin, staged_bin)
+        ofs_array_push(psrc, staged_bin)
+        ofs_array_push(pdst, "res://project.binary")
+
+        tarefas.log(motor, "Autoload TBXLocaleMenu incluído (path: " + game_path + ").")
+        return true
+    }
+
+    // [autoload] TBXLocaleMenu e o .translation do idioma na lista de traducoes do projeto
+    vein _projeto_com_autoload(texto: obsidian, tag: obsidian) -> obsidian {
+        forge t = texto
+        if (!ofs_str_contains(t, "TBXLocaleMenu")) {
+            forge linha = "TBXLocaleMenu=\"*res://tbx/tbx_locale_menu.gd\""
+            if (ofs_str_contains(t, "[autoload]")) {
+                t = _replace_primeiro(t, "[autoload]", "[autoload]\n" + linha)
+            } else {
+                t = t + "\n[autoload]\n" + linha + "\n"
+            }
+        }
+        forge alvo = "res://locale." + _minusc(tag) + ".translation"
+        if (!ofs_str_contains(t, alvo)) {
+            // a chave aparece como `locale/translations=` dentro de [internationalization]
+            // (formato do project.godot) ou por extenso; o Rust so procurava por extenso e
+            // criava uma 2a secao [internationalization] (que podia apagar as traducoes do jogo)
+            forge pos = _acha(t, "internationalization/locale/translations")
+            if (pos < 0) {
+                forge sec = _acha(t, "[internationalization]")
+                if (sec >= 0) {
+                    forge chave = _acha_de(t, "\nlocale/translations=", sec)
+                    forge prox = _acha_de(t, "\n[", sec + 1)
+                    if (chave >= 0 && (prox < 0 || chave < prox)) { pos = chave + 1 }
+                }
+            }
+            if (pos >= 0) {
+                // o delimitador da lista ( ou [ que vier primeiro, SO na linha da chave
+                forge fim_linha = _acha_de(t, "\n", pos)
+                if (fim_linha < 0) { fim_linha = ofs_str_len(t) }
+                forge ab = -1
+                forge q = pos
+                while (q < fim_linha && ab < 0) {
+                    forge cq = ofs_str_char_at(t, q)
+                    if (cq == 91 || cq == 40) { ab = q }
+                    q++
+                }
+                if (ab >= 0) {
+                    forge fecha_c = 93
+                    if (ofs_str_char_at(t, ab) == 40) { fecha_c = 41 }
+                    forge fe = ab + 1
+                    while (fe < ofs_str_len(t) && ofs_str_char_at(t, fe) != fecha_c) { fe++ }
+                    if (fe < ofs_str_len(t)) {
+                        forge dentro = _aparar(ofs_str_substr(t, ab + 1, fe - ab - 1))
+                        forge item = "\"" + alvo + "\""
+                        forge novo = item
+                        if (ofs_str_len(dentro) > 0) { novo = dentro + ", " + item }
+                        t = ofs_str_substr(t, 0, ab + 1) + novo + ofs_str_substr(t, fe, ofs_str_len(t) - fe)
+                    }
+                }
+            } else if (ofs_str_contains(t, "[internationalization]")) {
+                // secao existe sem a chave: a chave entra dentro dela
+                t = _replace_primeiro(t, "[internationalization]", "[internationalization]\nlocale/translations=PackedStringArray(\"" + alvo + "\")")
+            } else {
+                t = t + "\n[internationalization]\nlocale/translations=PackedStringArray(\"" + alvo + "\")\n"
+            }
+        }
+        return t
+    }
+
+    // posicao da primeira ocorrencia de agulha em t (-1 se nao ha)
+    vein _acha(t: obsidian, agulha: obsidian) -> stone {
+        forge n = ofs_str_len(t)
+        forge m = ofs_str_len(agulha)
+        if (m == 0) { return 0 }
+        forge i = 0
+        while (i + m <= n) {
+            if (ofs_str_char_at(t, i) == ofs_str_char_at(agulha, 0) && ofs_str_eq(ofs_str_substr(t, i, m), agulha)) { return i }
+            i++
+        }
+        return -1
+    }
+
+    vein _acha_de(t: obsidian, agulha: obsidian, de: stone) -> stone {
+        forge resto = ofs_str_substr(t, de, ofs_str_len(t) - de)
+        forge p = _acha(resto, agulha)
+        if (p < 0) { return -1 }
+        return de + p
+    }
+
+    vein _replace_primeiro(t: obsidian, a: obsidian, b: obsidian) -> obsidian {
+        forge p = _acha(t, a)
+        if (p < 0) { return t }
+        return ofs_str_substr(t, 0, p) + b + ofs_str_substr(t, p + ofs_str_len(a), ofs_str_len(t) - p - ofs_str_len(a))
+    }
+
+    vein _escapa_gd(s: obsidian) -> obsidian {
+        return _replace_todos(_replace_todos(s, "\\", "\\\\"), "\"", "\\\"")
+    }
+
+    // embute os arquivos modificados no pck/exe com gdre_tools (embed_patched_file)
+    vein embed_patched_file(game_path: obsidian, pck_path: obsidian, mod_res: Array<obsidian>, mod_file: Array<obsidian>, tag: obsidian, target_label: obsidian, motor: stone) -> void {
+        if (ofs_array_len(mod_res) == 0) { throw "Nenhum arquivo para embutir." }
+        forge gdre = gdre_tools.locate()
+        if (ofs_str_len(gdre) == 0) { throw "gdre_tools não encontrado" }
+        tarefas.log(motor, "Usando GDRE Tools: " + gdre)
+        forge staging = _temp_dir("tbx-gdre-patch")
+        forge psrc: Array<obsidian> = []
+        forge pdst: Array<obsidian> = []
+        forge k = 0
+        while (k < ofs_array_len(mod_res)) {
+            forge local = staging + "/" + _nome_staging(ofs_array_get(mod_res, k))
+            paths.copia_arquivo(ofs_array_get(mod_file, k), local)
+            ofs_array_push(psrc, local)
+            ofs_array_push(pdst, ofs_array_get(mod_res, k))
+            k++
+        }
+        tarefas.log(motor, "Registrando autoload do seletor de idioma...")
+        tremor {
+            if (install_locale_menu_autoload(game_path, pck_path, tag, target_label, staging, psrc, pdst, motor)) {
+                tarefas.log(motor, "Seletor de idioma incluído via autoload.")
+            } else {
+                tarefas.log(motor, "[Aviso] Autoload do seletor não aplicado (jogo sem project.binary acessível?).")
+            }
+        } catch (e: obsidian) {
+            tarefas.log(motor, "[Aviso] Falha ao registrar autoload: " + e + " (seguindo sem ele).")
+        }
+
+        forge exe_embutido = _termina(_minusc(game_path), ".exe") && ofs_str_eq(pck_path, game_path)
+        forge ext = "pck"
+        if (exe_embutido) { ext = "exe" }
+        forge saida = paths.pai(game_path) + "/" + _radical(game_path) + "_" + tag + "." + ext
+        forge backup = game_path + ".tbx_bak"
+        if (!paths.existe(backup)) {
+            paths.copia_arquivo(game_path, backup)
+            tarefas.log(motor, "Backup do original: " + backup)
+        }
+        tarefas.log(motor, "Embutindo " + ofs_stone_to_obsidian(ofs_array_len(psrc)) + " arquivo(s) traduzido(s) em " + saida + " ...")
+        forge embed = ""
+        if (exe_embutido) { embed = game_path }
+        gdre_tools.patch_embed(pck_path, psrc, pdst, embed, saida)
+        tarefas.log(motor, "Jogo traduzido gerado: " + saida + ". Execute este arquivo (o original está intacto).")
+        paths.remover_pasta(staging)
+    }
+
+    // pck usado para a extracao/injecao (regras de extract_texts)
+    vein _escolhe_pck(game_path: obsidian) -> obsidian {
+        forge pck = game_path
+        if (_termina(_minusc(game_path), ".exe")) {
+            forge ext = _troca_ext(game_path, "pck")
+            if (paths.existe(ext)) {
+                forge tam_exe = xen_size(game_path)
+                forge tam_pck = xen_size(ext)
+                if (tam_pck > tam_exe || tam_exe < 100000000) { pck = ext }
+            }
+        }
+        return pck
+    }
+
+    // ---------- extracao ----------
+
+    // lista (caminho, conteudo) de arquivos externos ao pck, na pasta do jogo (walkdir)
+    vein _arquivos_externos(pasta: obsidian) -> Array<obsidian> {
+        return fs.walk(pasta)
+    }
+
+    vein _valida_ext(lower: obsidian) -> bool {
+        forge exts: Array<obsidian> = [".dtl", ".dialogue", ".tscn", ".tres", ".po", ".json", ".cfg", ".txt"]
+        forge k = 0
+        while (k < ofs_array_len(exts)) {
+            if (_termina(lower, ofs_array_get(exts, k))) { return true }
+            k++
+        }
+        return false
+    }
+
+    vein _sufixo_de(lower: obsidian) -> obsidian {
+        if (_termina(lower, ".dtl")) { return ".dtl" }
+        if (_termina(lower, ".dialogue")) { return ".dialogue" }
+        if (_termina(lower, ".json")) { return ".json" }
+        if (_termina(lower, ".cfg")) { return ".cfg" }
+        if (_termina(lower, ".txt")) { return ".txt" }
+        if (_termina(lower, ".po")) { return ".po" }
+        return ".tscn"
+    }
+
+    vein _eh_creditos(lower: obsidian) -> bool {
+        return ofs_str_contains(lower, "credits") || ofs_str_contains(lower, "patron") || ofs_str_contains(lower, "supporter")
+    }
+
+    vein _eh_cmd_dtl(t: obsidian) -> bool {
+        return _comeca(t, "set ") || _comeca(t, "if ") || _comeca(t, "elif ") || _comeca(t, "else") || _comeca(t, "join ") || _comeca(t, "leave ") || _comeca(t, "jump ") || _comeca(t, "label ")
+    }
+
+    vein _eh_cmd_dialogue(t: obsidian) -> bool {
+        return _comeca(t, "~") || _comeca(t, "=>") || _comeca(t, "do ") || _comeca(t, "if ") || _comeca(t, "elif ") || _comeca(t, "else") || _comeca(t, "match ")
+    }
+
+    // alfabetico (aproximacao): tem letra ASCII ou byte >= 128
+    vein _alfa(s: obsidian) -> bool {
+        return _tem_letra(s)
+    }
+
+    // indentacao (espacos iniciais da linha)
+    vein _indent(line: obsidian) -> obsidian {
+        forge k = 0
+        while (k < ofs_str_len(line) && _espaco(ofs_str_char_at(line, k))) { k++ }
+        return ofs_str_substr(line, 0, k)
+    }
+
+    // extrai os textos do jogo e grava translation.json (com traducao via API)
+    vein extract_texts(game_path: obsidian, folder_name: obsidian, source_lang: obsidian, target_lang: obsidian, threads: stone, api_engine: obsidian, overwrite: bool, usar_pivo: bool, tags_ignoradas: Array<obsidian>, motor: stone) -> void {
+        api.preparar()
+        forge pck = _escolhe_pck(game_path)
+        if (!paths.existe(pck)) { throw "Arquivo PCK ou Executável não encontrado." }
+        forge out_dir = output_folder(game_path, folder_name, target_lang)
+        paths.criar_pasta(out_dir)
+        forge translated_json = out_dir + "/translation.json"
+        if (overwrite) {
+            fs.write(translated_json, "{}")
+            tarefas.log(motor, "Tradução anterior limpa: " + translated_json)
+        }
+        tarefas.log(motor, "Lendo cabeçalho do PCK: " + pck)
+        forge arq = godot_pck.read_pck_header(pck)
+
+        forge disponiveis: Array<obsidian> = []
+        forge k = 0
+        while (k < ofs_array_len(arq.files)) {
+            forge nome = _nome_base(ofs_array_get(arq.files, k).path)
+            if (_comeca(nome, "locale.") && _termina(nome, ".translation") && ofs_str_len(nome) > 19) {
+                ofs_array_push(disponiveis, ofs_str_substr(nome, 7, ofs_str_len(nome) - 19))
+            }
+            k++
+        }
+        forge loc_src = resolve_native_locale(source_lang, disponiveis)
+        if (ofs_str_len(loc_src) == 0) { loc_src = api.get_lang_code(source_lang) }
+        tarefas.log(motor, "Idioma selecionado: " + source_lang + " → usando somente locale '" + loc_src + "'.")
+        forge src_base = api.get_lang_code_of_locale(loc_src)
+
+        forge tem_po = false
+        k = 0
+        while (k < ofs_array_len(arq.files)) {
+            forge pl = _po_locale(_norm_res(ofs_array_get(arq.files, k).path))
+            if (ofs_str_len(pl) > 0 && ofs_str_eq(api.get_lang_code_of_locale(pl), src_base)) { tem_po = true }
+            k++
+        }
+
+        // catalogo binario nativo (dump via Godot)
+        forge nat = _mapa_novo()
+        forge sufixo_sel = "locale." + _minusc(loc_src) + ".translation"
+        k = 0
+        while (k < ofs_array_len(arq.files)) {
+            forge e = ofs_array_get(arq.files, k)
+            k++
+            if (!_termina(_norm_res(e.path), sufixo_sel)) { continue }
+            forge tmp_dir = _temp_dir("tbx-godot-entry")
+            forge tmp = tmp_dir + "/data.translation"
+            _copia_entrada(pck, e.offset, e.size, tmp)
+            tremor {
+                nat = _dump_nativo(tmp)
+                tarefas.log(motor, "Catálogo binário '" + e.path + "': " + ofs_stone_to_obsidian(ofs_array_len(nat.chaves)) + " mensagens.")
+            } catch (err: obsidian) {
+                nat = _mapa_novo()
+                tarefas.log(motor, "[Aviso] Não foi possível ler '" + e.path + "': " + err)
+            }
+            paths.remover_pasta(tmp_dir)
+            break
+        }
+
+        // catalogo cross-locale (msgid -> msgstr de outros idiomas)
+        forge cross = _mapa_novo()
+        k = 0
+        while (k < ofs_array_len(arq.files)) {
+            forge e2 = ofs_array_get(arq.files, k)
+            k++
+            forge pl2 = _po_locale(_norm_res(e2.path))
+            if (ofs_str_len(pl2) == 0) { continue }
+            if (ofs_str_eq(api.get_lang_code_of_locale(pl2), src_base)) { continue }
+            forge texto = _texto_entrada(pck, e2.offset, e2.size)
+            forge pares = parse_po_catalog(texto)
+            forge j = 0
+            while (j < ofs_array_len(pares.chaves)) {
+                if (ofs_str_len(ofs_array_get(pares.chaves, j)) > 0 && ofs_str_len(ofs_array_get(pares.listas, j)) > 0) {
+                    if (!textmap.has(cross.indice, ofs_array_get(pares.chaves, j))) {
+                        _mapa_poe(cross, ofs_array_get(pares.chaves, j), ofs_array_get(pares.listas, j))
+                    }
+                }
+                j++
+            }
+        }
+        if (ofs_array_len(cross.chaves) > 0) {
+            tarefas.log(motor, "Catálogo cross-locale: " + ofs_stone_to_obsidian(ofs_array_len(cross.chaves)) + " msgids com significado extraído de outros idiomas.")
+        }
+
+        // escaneia recursos binarios .scn/.res
+        forge is_en = ofs_str_eq(_minusc(loc_src), "en")
+        forge n_emb = 0
+        forge n_cena = 0
+        k = 0
+        while (k < ofs_array_len(arq.files)) {
+            forge e3 = ofs_array_get(arq.files, k)
+            k++
+            if (!_binario_cena(e3.path)) { continue }
+            if (_e_locale_res(_norm_res(e3.path)) && !_pertence_locale(e3.path, loc_src)) { continue }
+            forge addr = _ler_entrada(pck, e3.offset, e3.size)
+            if (addr == 0) { continue }
+            if (is_en) {
+                forge dial = _dialogos_bin(addr, e3.size)
+                forge j2 = 0
+                while (j2 < ofs_array_len(dial)) {
+                    if (!textmap.has(nat.indice, ofs_array_get(dial, j2))) { _mapa_poe(nat, ofs_array_get(dial, j2), ofs_array_get(dial, j2)) }
+                    n_emb++
+                    j2++
+                }
+            }
+            forge chaves_bin = _tr_keys_bin(addr, e3.size)
+            forge j3 = 0
+            while (j3 < ofs_array_len(chaves_bin)) {
+                forge ch = ofs_array_get(chaves_bin, j3)
+                if (!textmap.has(nat.indice, ch)) {
+                    _mapa_poe(nat, ch, humanize_tr_key(ch))
+                    n_cena++
+                }
+                j3++
+            }
+        }
+        if (n_emb > 0) { tarefas.log(motor, "Recursos binários (.scn/.res): " + ofs_stone_to_obsidian(n_emb) + " textos visíveis encontrados.") }
+        if (n_cena > 0) { tarefas.log(motor, "Chaves de UI embutidas em cenas binárias: " + ofs_stone_to_obsidian(n_cena) + " encontradas (ex.: MAIN_MENU_PLAY).") }
+
+        // arquivos a traduzir: do pck e de fora dele (pasta do jogo)
+        forge fontes_cam: Array<obsidian> = []
+        forge fontes_txt: Array<obsidian> = []
+        k = 0
+        while (k < ofs_array_len(arq.files)) {
+            forge e4 = ofs_array_get(arq.files, k)
+            k++
+            forge baixo = _minusc(e4.path)
+            if (_eh_creditos(baixo)) { continue }
+            forge aceito_lang = _pertence_locale(e4.path, loc_src) && !_editor_l10n(e4.path) && !_editor_cache(e4.path)
+            forge norm4 = _norm_res(e4.path)
+            forge pl4 = _po_locale(norm4)
+            forge sel_po = ofs_str_len(pl4) > 0 && ofs_str_eq(api.get_lang_code_of_locale(pl4), src_base)
+            forge aceito = (_story(e4.path) && !_editor_l10n(e4.path) && !_editor_cache(e4.path))
+            if (tem_po) { aceito = aceito || sel_po } else { aceito = aceito || aceito_lang }
+            if (_valida_ext(baixo) && aceito) {
+                ofs_array_push(fontes_cam, e4.path)
+                ofs_array_push(fontes_txt, _texto_entrada(pck, e4.offset, e4.size))
+            }
+        }
+        forge pasta_pck = paths.pai(pck)
+        forge externos = _arquivos_externos(pasta_pck)
+        k = 0
+        while (k < ofs_array_len(externos)) {
+            forge caminho = ofs_array_get(externos, k)
+            k++
+            forge baixo2 = _minusc(caminho)
+            if (_eh_creditos(baixo2)) { continue }
+            if (_termina(baixo2, ".exe") || _termina(baixo2, ".pck") || ofs_str_contains(baixo2, "translation.json") || ofs_str_contains(baixo2, "tbx_") || _termina(baixo2, ".txt")) { continue }
+            if (!_valida_ext(baixo2)) { continue }
+            if (!paths.eh_arquivo(caminho)) { continue }
+            forge rel = _relativo(pasta_pck, caminho)
+            forge virtual_path = "res://" + rel
+            forge norm5 = _norm_res(virtual_path)
+            forge pl5 = _po_locale(norm5)
+            forge sel_po5 = ofs_str_len(pl5) > 0 && ofs_str_eq(api.get_lang_code_of_locale(pl5), src_base)
+            forge aceito5 = (_story(virtual_path) && !_editor_l10n(virtual_path) && !_editor_cache(virtual_path))
+            if (tem_po) { aceito5 = aceito5 || sel_po5 } else { aceito5 = aceito5 || (_pertence_locale(virtual_path, loc_src) && !_editor_l10n(virtual_path) && !_editor_cache(virtual_path)) }
+            if (aceito5) {
+                ofs_array_push(fontes_cam, virtual_path)
+                ofs_array_push(fontes_txt, fs.read(caminho))
+            }
+        }
+        tarefas.log(motor, "Encontrados " + ofs_stone_to_obsidian(ofs_array_len(fontes_cam)) + " arquivos/recursos traduzíveis.")
+        k = 0
+        while (k < ofs_array_len(fontes_cam)) {
+            tarefas.log(motor, "Fonte selecionada: " + ofs_array_get(fontes_cam, k))
+            k++
+        }
+
+        // textos: catalogo nativo primeiro, depois PO e arquivos de dialogo
+        forge ids = _ids_novo()
+        forge textos: Array<obsidian> = []
+        k = 0
+        while (k < ofs_array_len(nat.chaves)) {
+            forge mid = ofs_array_get(nat.chaves, k)
+            forge src_t = ofs_array_get(nat.valores, k)
+            if (ofs_str_len(_aparar(src_t)) == 0) { src_t = mid }
+            if (ofs_str_len(_aparar(src_t)) > 0) {
+                _ids_add(ids, src_t, mid)
+                ofs_array_push(textos, src_t)
+            }
+            k++
+        }
+
+        k = 0
+        while (k < ofs_array_len(fontes_cam)) {
+            forge path = ofs_array_get(fontes_cam, k)
+            forge conteudo = ofs_array_get(fontes_txt, k)
+            k++
+            forge sufixo = _sufixo_de(_minusc(path))
+            if (ofs_str_eq(sufixo, ".po")) {
+                forge pares_po = parse_po_catalog(conteudo)
+                forge j4 = 0
+                while (j4 < ofs_array_len(pares_po.chaves)) {
+                    forge mid2 = ofs_array_get(pares_po.chaves, j4)
+                    forge trad_src = ofs_array_get(pares_po.listas, j4)
+                    j4++
+                    forge fonte = trad_src
+                    if (ofs_str_len(_aparar(trad_src)) == 0) {
+                        if (_chave_po(mid2)) {
+                            if (textmap.has(nat.indice, mid2)) { fonte = _mapa_lookup(nat, mid2) }
+                            else if (textmap.has(cross.indice, mid2)) { fonte = _mapa_lookup(cross, mid2) }
+                            else { continue }
+                        } else {
+                            fonte = mid2
+                        }
+                    }
+                    if (ofs_str_len(_aparar(fonte)) > 0) {
+                        _ids_add(ids, fonte, mid2)
+                        ofs_array_push(textos, fonte)
+                    }
+                }
+                continue
+            }
+            forge linhas_c = _linhas(conteudo)
+            forge j5 = 0
+            while (j5 < ofs_array_len(linhas_c)) {
+                forge line = ofs_array_get(linhas_c, j5)
+                j5++
+                forge t = _aparar(line)
+                if (ofs_str_len(t) == 0 || ofs_str_char_at(t, 0) == 35) { continue }
+                if (ofs_str_eq(sufixo, ".dtl")) {
+                    forge a = _re_attr_dtl(line)
+                    if (a.ok) {
+                        ofs_array_push(textos, a.texto)
+                        continue
+                    }
+                    forge ch = _re_escolha(line)
+                    if (ch.ok) {
+                        ofs_array_push(textos, ch.texto)
+                        continue
+                    }
+                    forge is_cmd = _eh_cmd_dtl(t)
+                    forge sp = _re_speaker(line)
+                    if (sp.ok) {
+                        if (!is_cmd) { ofs_array_push(textos, sp.texto) }
+                        continue
+                    }
+                    if (!is_cmd && ofs_str_len(t) > 1 && _tem_letra(t) && _find(t, "=", 0) < 0 && ofs_str_char_at(t, 0) != 91) {
+                        ofs_array_push(textos, t)
+                    }
+                } else if (ofs_str_eq(sufixo, ".dialogue")) {
+                    if (!_eh_cmd_dialogue(t)) {
+                        forge txt_d = t
+                        if (_comeca(txt_d, "- ")) { txt_d = _aparar(ofs_str_substr(txt_d, 2, ofs_str_len(txt_d) - 2)) }
+                        if (ofs_str_len(txt_d) > 1 && _tem_letra(txt_d)) { ofs_array_push(textos, txt_d) }
+                    }
+                } else if (ofs_str_eq(sufixo, ".tscn")) {
+                    forge ts = _re_tscn(line)
+                    if (ts.ok) { ofs_array_push(textos, ts.texto) }
+                } else if (ofs_str_eq(sufixo, ".json")) {
+                    forge js = _re_json(line)
+                    if (js.ok) { ofs_array_push(textos, js.texto) }
+                } else if (ofs_str_eq(sufixo, ".cfg")) {
+                    forge cf = _sem_casa()
+                    if (_story(path)) { cf = _re_historia(line) } else { cf = _re_cfg(line) }
+                    if (cf.ok) { ofs_array_push(textos, cf.texto) }
+                } else if (ofs_str_eq(sufixo, ".txt")) {
+                    if (ofs_str_len(line) > 1 && _tem_letra(line)) { ofs_array_push(textos, line) }
+                }
+            }
+        }
+
+        // unicos (ordem de primeira aparicao), len > 1 e com letra
+        forge unicos: Array<obsidian> = []
+        forge vistos_u = textmap.new()
+        k = 0
+        while (k < ofs_array_len(textos)) {
+            forge tt = ofs_array_get(textos, k)
+            k++
+            if (textmap.has(vistos_u, tt)) { continue }
+            textmap.set(vistos_u, tt, 1)
+            if (ofs_str_len(tt) > 1 && _tem_letra(tt)) { ofs_array_push(unicos, tt) }
+        }
+        tarefas.log(motor, "Extração concluída: " + ofs_stone_to_obsidian(ofs_array_len(unicos)) + " textos únicos encontrados para traduzir.")
+        if (ofs_array_len(unicos) == 0) {
+            throw "Nenhum texto foi encontrado para o idioma '" + source_lang + "'. Escolha um idioma existente no jogo ou use Patch direto."
+        }
+
+        // colisoes de humanizacao (so log)
+        forge colisoes = 0
+        k = 0
+        forge gl_col = ids.g.listas
+        while (k < ids.total) {
+            forge lst_col = ofs_array_get(gl_col, k)
+            if (ofs_array_len(lst_col) > 1) { colisoes++ }
+            k++
+        }
+        if (colisoes > 0) { tarefas.log(motor, "[Info] " + ofs_stone_to_obsidian(colisoes) + " fontes humanizadas cobrem múltiplas chaves.") }
+
+        forge ids_path = out_dir + "/godot_message_ids.json"
+        fs.write(ids_path, _json_ids_texto(ids.g))
+        tarefas.log(motor, ofs_stone_to_obsidian(ids.total) + " IDs nativos preservados em " + ids_path + ".")
+
+        forge tgt = api.get_lang_code(target_lang)
+        forge tmap = _mapa_novo()
+        if (paths.eh_arquivo(translated_json) && !overwrite) {
+            forge lido = _json_mapa(fs.read(translated_json))
+            if (lido.indice >= 0) { tmap = lido }
+        }
+        forge a_traduzir: Array<obsidian> = []
+        forge hits = 0
+        k = 0
+        while (k < ofs_array_len(unicos)) {
+            forge u = ofs_array_get(unicos, k)
+            k++
+            if (textmap.has(tmap.indice, u)) { continue }
+            forge std = dictionary.lookup(u, tgt)
+            if (ofs_str_len(std) > 0) {
+                _mapa_poe(tmap, u, std)
+                hits++
+            } else {
+                ofs_array_push(a_traduzir, u)
+            }
+        }
+        if (hits > 0) { tarefas.log(motor, "[Dicionário Padrão] " + ofs_stone_to_obsidian(hits) + " termos resolvidos instantaneamente.") }
+
+        // traducao em lotes de 64, com as variaveis {N} protegidas
+        forge processados = 0
+        forge total = ofs_array_len(a_traduzir)
+        forge foi_cancelado = false
+        forge falhas: Array<obsidian> = []
+        forge src_code = api.get_lang_code(source_lang)
+        forge inicio = 0
+        while (inicio < total) {
+            if (tarefas.cancelado(motor)) {
+                tarefas.log(motor, "Cancelamento solicitado...")
+                foi_cancelado = true
+                break
+            }
+            forge fim = inicio + 64
+            if (fim > total) { fim = total }
+            tarefas.log(motor, "Traduzindo lote " + ofs_stone_to_obsidian(inicio / 64 + 1) + " de " + ofs_stone_to_obsidian((total + 63) / 64) + " (" + ofs_stone_to_obsidian(fim - inicio) + " blocos)...")
+            forge lote_prot: Array<obsidian> = []
+            forge lote_de: Array<Array<obsidian>> = []
+            forge lote_para: Array<Array<obsidian>> = []
+            k = inicio
+            while (k < fim) {
+                forge orig = ofs_array_get(a_traduzir, k)
+                k++
+                forge rep_de: Array<obsidian> = []
+                forge rep_para: Array<obsidian> = []
+                forge spans = _protegidos(orig)
+                forge saida_p = ""
+                forge pos = 0
+                forge tok = 0
+                forge s2 = 0
+                while (s2 < ofs_array_len(spans)) {
+                    forge si = ofs_array_get(spans, s2)
+                    forge sf = ofs_array_get(spans, s2 + 1)
+                    saida_p = saida_p + ofs_str_substr(orig, pos, si - pos)
+                    forge var_t = ofs_str_substr(orig, si, sf - si)
+                    forge ph = "TBXVAR" + ofs_stone_to_obsidian(tok)
+                    ofs_array_push(rep_de, var_t)
+                    ofs_array_push(rep_para, ph)
+                    saida_p = saida_p + ph
+                    tok++
+                    pos = sf
+                    s2 = s2 + 2
+                }
+                saida_p = saida_p + ofs_str_substr(orig, pos, ofs_str_len(orig) - pos)
+                ofs_array_push(lote_prot, saida_p)
+                ofs_array_push(lote_de, rep_de)
+                ofs_array_push(lote_para, rep_para)
+            }
+            forge traduzidos: Array<obsidian> = []
+            forge lote_ok = true
+            tremor {
+                traduzidos = api.translate_batch_concurrent(lote_prot, src_code, tgt, threads, usar_pivo, tags_ignoradas)
+            } catch (e: obsidian) {
+                lote_ok = false
+            }
+            if (lote_ok) {
+                k = 0
+                while (k < ofs_array_len(traduzidos)) {
+                    forge tr = ofs_array_get(traduzidos, k)
+                    forge rd = ofs_array_get(lote_de, k)
+                    forge rp = ofs_array_get(lote_para, k)
+                    forge q = 0
+                    while (q < ofs_array_len(rp)) {
+                        tr = _replace_todos(tr, ofs_array_get(rp, q), ofs_array_get(rd, q))
+                        q++
+                    }
+                    forge orig2 = ofs_array_get(a_traduzir, inicio + k)
+                    tarefas.log(motor, "  [OK] " + _sem_nl(orig2) + " -> " + _sem_nl(tr))
+                    _mapa_poe(tmap, orig2, tr)
+                    k++
+                }
+            } else {
+                tarefas.log(motor, "Lote recusado pelo tradutor; tentando item por item.")
+                k = 0
+                while (k < ofs_array_len(lote_prot)) {
+                    if (tarefas.cancelado(motor)) { foi_cancelado = true; break }
+                    forge orig3 = ofs_array_get(a_traduzir, inicio + k)
+                    forge unico: Array<obsidian> = []
+                    ofs_array_push(unico, ofs_array_get(lote_prot, k))
+                    tremor {
+                        forge res = api.translate_batch(unico, "", src_code, tgt, usar_pivo, tags_ignoradas)
+                        if (ofs_array_len(res) > 0) {
+                            forge tr2 = ofs_array_get(res, ofs_array_len(res) - 1)
+                            forge rd2 = ofs_array_get(lote_de, k)
+                            forge rp2 = ofs_array_get(lote_para, k)
+                            forge q2 = 0
+                            while (q2 < ofs_array_len(rp2)) {
+                                tr2 = _replace_todos(tr2, ofs_array_get(rp2, q2), ofs_array_get(rd2, q2))
+                                q2++
+                            }
+                            tarefas.log(motor, "  [OK] " + _sem_nl(orig3) + " -> " + _sem_nl(tr2))
+                            _mapa_poe(tmap, orig3, tr2)
+                        }
+                    } catch (e2: obsidian) {
+                        ofs_array_push(falhas, e2)
+                    }
+                    k++
+                }
+            }
+            processados = processados + (fim - inicio)
+            tarefas.progresso(motor, processados, total)
+            fs.write(translated_json, _json_mapa_texto(tmap))
+            inicio = fim
+            if (foi_cancelado) { break }
+        }
+        fs.write(translated_json, _json_mapa_texto(tmap))
+
+        if (foi_cancelado) {
+            tarefas.log(motor, "[Aviso] Extração cancelada. Os textos foram salvos em " + translated_json + ".")
+            tarefas.cancelou(motor)
+        } else if (ofs_array_len(falhas) > 0) {
+            throw ofs_stone_to_obsidian(ofs_array_len(falhas)) + " texto(s) não foram traduzidos. Verifique a conexão ou o bloqueio do Google Translate. Primeiro erro: " + ofs_array_get(falhas, 0)
+        } else {
+            tarefas.log(motor, "Sucesso! Textos extraídos e traduzidos salvos em: " + translated_json)
+            tarefas.fim(motor, "Extração concluída! Verifique o Editor de Tradução se quiser fazer ajustes manuais antes de Injetar.")
+        }
+    }
+
+    vein _sem_nl(s: obsidian) -> obsidian {
+        return _replace_todos(s, "\n", " ")
+    }
+
+    vein _relativo(base: obsidian, p: obsidian) -> obsidian {
+        if (ofs_str_len(p) > ofs_str_len(base) && ofs_str_eq(ofs_str_substr(p, 0, ofs_str_len(base)), base)) {
+            return ofs_str_substr(p, ofs_str_len(base) + 1, ofs_str_len(p) - ofs_str_len(base) - 1)
+        }
+        return p
+    }
+
+    // mapa de ids mutavel (usado por extract_texts)
+    vein _ids_novo() -> GodotIdsAcc {
+        forge a: GodotIdsAcc
+        a.g = _ids_vazio()
+        a.total = 0
+        return a
+    }
+
+    vein _ids_vazio() -> GodotIds {
+        forge g: GodotIds
+        g.chaves = []
+        g.listas = []
+        g.indice = textmap.new()
+        return g
+    }
+
+    // adiciona `id` a lista da fonte `fonte` (sem repetir)
+    vein _ids_add(acc: GodotIdsAcc, fonte: obsidian, id: obsidian) -> void {
+        // campos aninhados (acc.g.x) sao lidos para variaveis locais: o backend nao
+        // trata ofs_array_get sobre array de array de monolith aninhado
+        forge gindice = acc.g.indice
+        forge gchaves = acc.g.chaves
+        forge glistas = acc.g.listas
+        if (!textmap.has(gindice, fonte)) {
+            textmap.set(gindice, fonte, ofs_array_len(gchaves))
+            ofs_array_push(gchaves, fonte)
+            forge nova: Array<obsidian> = []
+            ofs_array_push(glistas, nova)
+        }
+        forge lista = ofs_array_get(glistas, textmap.get(gindice, fonte))
+        if (_indice_lista(lista, id) < 0) { ofs_array_push(lista, id) }
+        acc.total = ofs_array_len(gchaves)
+    }
+
+    // injecao: traducoes do translation.json de volta no jogo (inject_translation)
+    vein inject_translation(game_path: obsidian, folder_name: obsidian, source_lang: obsidian, target_lang: obsidian, estrategia: obsidian, requested_locale: obsidian, motor: stone) -> void {
+        forge out_dir = output_folder(game_path, folder_name, target_lang)
+        forge translated_json = out_dir + "/translation.json"
+        if (!paths.eh_arquivo(translated_json)) { throw "Nenhum arquivo translation.json encontrado! Faça a extração primeiro." }
+        forge tmap = _json_mapa(fs.read(translated_json))
+        if (tmap.indice < 0) { throw "Erro ao ler JSON do translation.json" }
+        forge ids_txt = out_dir + "/godot_message_ids.json"
+        forge ids = _ids_vazio()
+        if (paths.eh_arquivo(ids_txt)) {
+            forge lidos_ids = _json_ids(fs.read(ids_txt))
+            if (lidos_ids.indice >= 0) { ids = lidos_ids }
+        }
+        forge locais: GodotLocales
+        locais.caminhos = []
+        locais.codigos = []
+        tremor {
+            locais = detect_native_locales(game_path)
+        } catch (e: obsidian) {
+            locais.caminhos = []
+            locais.codigos = []
+        }
+        forge estr = "direct"
+        if (ofs_str_eq(estrategia, "force_slot")) {
+            estr = "force"
+        } else if (ofs_str_eq(estrategia, "direct_patch")) {
+            estr = "direct"
+        } else if (ofs_array_len(locais.codigos) > 0) {
+            estr = "force"
+        }
+
+        if (ofs_str_eq(estr, "force")) {
+            forge locale = ""
+            if (_indice_lista(locais.codigos, requested_locale) >= 0) {
+                locale = requested_locale
+            } else {
+                locale = resolve_native_locale(source_lang, locais.codigos)
+            }
+            if (ofs_str_len(locale) == 0) { throw "O idioma original selecionado não existe nos idiomas nativos deste jogo. Use Patch direto." }
+            if (ofs_array_len(locais.codigos) == 0) { throw "O jogo não possui um idioma nativo reutilizável. Use Patch direto." }
+            forge native_path = ""
+            forge k = 0
+            while (k < ofs_array_len(locais.caminhos)) {
+                if (_termina(ofs_array_get(locais.caminhos, k), "locale." + locale + ".translation") && ofs_str_len(native_path) == 0) { native_path = ofs_array_get(locais.caminhos, k) }
+                k++
+            }
+            if (ofs_str_len(native_path) == 0) { throw "Não foi encontrado o arquivo .translation do idioma selecionado." }
+            tarefas.log(motor, "Compilando PT-BR no slot '" + locale + "' já registrado pelo jogo...")
+            forge nmap = _mapa_novo()
+            forge resolvidos = 0
+            forge mantidos = 0
+            k = 0
+            while (k < ofs_array_len(tmap.chaves)) {
+                forge fonte = ofs_array_get(tmap.chaves, k)
+                forge trad_k = ofs_array_get(tmap.valores, k)
+                if (textmap.has(ids.indice, fonte)) {
+                    forge lista_ids = _ids_de(ids, fonte)
+                    forge j = 0
+                    while (j < ofs_array_len(lista_ids)) {
+                        _mapa_poe(nmap, ofs_array_get(lista_ids, j), trad_k)
+                        resolvidos++
+                        j++
+                    }
+                } else {
+                    mantidos++
+                    _mapa_poe(nmap, fonte, trad_k)
+                }
+                k++
+            }
+            tarefas.log(motor, "Compilando " + ofs_stone_to_obsidian(ofs_array_len(nmap.chaves)) + " mensagens (" + ofs_stone_to_obsidian(resolvidos) + " com ID mapeado, " + ofs_stone_to_obsidian(mantidos) + " usando a própria fonte como msgid).")
+            forge compilado = compile_native_translation(nmap.chaves, nmap.valores, locale)
+            forge pck_n = locate_pck(game_path)
+            forge mres: Array<obsidian> = [native_path]
+            forge mfile: Array<obsidian> = [compilado]
+            forge label = api.get_lang_name(api.get_lang_code(target_lang))
+            tremor {
+                embed_patched_file(game_path, pck_n, mres, mfile, locale, label, motor)
+            } catch (e2: obsidian) {
+                tarefas.log(motor, "[Aviso] Injeção direta via gdre_tools falhou (" + e2 + "); gerando patch PCK separado.")
+                forge patch_n = paths.pai(pck_n) + "/" + _radical(pck_n) + "_patch_1.pck"
+                godot_pck.create_patch_pck(patch_n, mres, mfile)
+                tarefas.log(motor, "Patch instalado em " + patch_n + ". No menu do jogo, escolha o idioma '" + locale + "' para usar PT-BR.")
+            }
+            tarefas.fim(motor, "Injeção Godot nativa concluída!")
+            return
+        }
+
+        // patch direto: reescreve os textos nos arquivos do pck e da pasta do jogo
+        forge pck = _escolhe_pck(game_path)
+        if (!paths.existe(pck)) { throw "Arquivo PCK ou Executável não encontrado." }
+        tarefas.log(motor, "Lendo cabeçalho do PCK: " + pck)
+        forge arq = godot_pck.read_pck_header(pck)
+        forge stage = _temp_dir("tbx-godot-mod")
+        forge mres2: Array<obsidian> = []
+        forge mfile2: Array<obsidian> = []
+        forge conts: Array<obsidian> = []
+        forge caminhos_fonte: Array<obsidian> = []
+        forge k2 = 0
+        while (k2 < ofs_array_len(arq.files)) {
+            forge e = ofs_array_get(arq.files, k2)
+            k2++
+            forge b = _minusc(e.path)
+            if (_eh_creditos(b) || _editor_l10n(e.path)) { continue }
+            if (_valida_ext(b)) {
+                ofs_array_push(caminhos_fonte, e.path)
+                ofs_array_push(conts, _texto_entrada(pck, e.offset, e.size))
+            }
+        }
+        forge pasta_p = paths.pai(pck)
+        forge ext2 = _arquivos_externos(pasta_p)
+        k2 = 0
+        while (k2 < ofs_array_len(ext2)) {
+            forge cam = ofs_array_get(ext2, k2)
+            k2++
+            forge b2 = _minusc(cam)
+            if (_eh_creditos(b2)) { continue }
+            if (_termina(b2, ".exe") || _termina(b2, ".pck") || ofs_str_contains(b2, "translation.json") || ofs_str_contains(b2, "tbx_") || _termina(b2, ".txt")) { continue }
+            if (!_valida_ext(b2) || !paths.eh_arquivo(cam)) { continue }
+            forge virt = "res://" + _relativo(pasta_p, cam)
+            if (_editor_l10n(virt)) { continue }
+            ofs_array_push(caminhos_fonte, virt)
+            ofs_array_push(conts, fs.read(cam))
+        }
+
+        forge k3 = 0
+        while (k3 < ofs_array_len(caminhos_fonte)) {
+            forge caminho3 = ofs_array_get(caminhos_fonte, k3)
+            forge conteudo3 = ofs_array_get(conts, k3)
+            k3++
+            forge suf = _sufixo_de(_minusc(caminho3))
+            forge novo = _reescreve(suf, conteudo3, tmap)
+            if (!ofs_str_eq(novo, conteudo3)) {
+                forge arq_st = stage + "/" + _nome_staging(caminho3)
+                fs.write(arq_st, novo)
+                _mod_poe(mres2, mfile2, caminho3, arq_st)
+            }
+        }
+
+        tremor {
+            run_godot_headless_patcher(game_path, translated_json, arq.format_version, caminhos_fonte, mres2, mfile2, stage, motor)
+        } catch (e3: obsidian) {
+            tarefas.log(motor, "[Aviso] A injeção headless Godot falhou: " + e3)
+        }
+
+        tarefas.log(motor, "Encontrados " + ofs_stone_to_obsidian(ofs_array_len(mres2)) + " arquivos modificados para salvar no patch.")
+        forge pck_nome = _radical(pck)
+        forge patch_pck = paths.pai(pck) + "/" + pck_nome + "_patch_1.pck"
+        forge label2 = api.get_lang_name(api.get_lang_code(target_lang))
+        forge tag2 = api.get_lang_code(target_lang)
+        tremor {
+            embed_patched_file(game_path, pck, mres2, mfile2, tag2, label2, motor)
+            tarefas.log(motor, "Sucesso! Tradução embutida diretamente no jogo (sem override.cfg).")
+        } catch (e4: obsidian) {
+            tarefas.log(motor, "[Aviso] Injeção direta via gdre_tools falhou (" + e4 + "); gerando patch PCK separado.")
+            godot_pck.create_patch_pck(patch_pck, mres2, mfile2)
+            tarefas.log(motor, "Patch gerado: " + patch_pck + ". Este modo substitui arquivos de diálogo, sem criar um override.cfg inválido.")
+        }
+        tarefas.fim(motor, "Injeção Godot concluída!")
+    }
+
+    // reescreve um arquivo de texto com as traducoes do mapa (patch direto)
+    vein _reescreve(suf: obsidian, conteudo: obsidian, tmap: GodotMapa) -> obsidian {
+        forge eol = "\n"
+        if (ofs_str_contains(conteudo, "\r\n")) { eol = "\r\n" }
+        forge saida = ""
+        forge linhas = _linhas(conteudo)
+        forge alterou = false
+        forge last_msgid = ""
+        forge k = 0
+        while (k < ofs_array_len(linhas)) {
+            forge line = ofs_array_get(linhas, k)
+            k++
+            forge t = _aparar(line)
+            if (ofs_str_eq(suf, ".po")) {
+                if (ofs_str_len(t) == 0 || ofs_str_char_at(t, 0) == 35) { saida = saida + line + eol; continue }
+                forge mid = _re_po(line, "msgid")
+                if (mid.ok) { last_msgid = mid.texto; saida = saida + line + eol; continue }
+                forge mstr = _re_po(line, "msgstr")
+                if (mstr.ok) {
+                    forge chave_busca = mstr.texto
+                    if (ofs_str_len(chave_busca) == 0) { chave_busca = last_msgid }
+                    if (ofs_str_len(chave_busca) > 0 && textmap.has(tmap.indice, chave_busca)) {
+                        forge tr = _mapa_lookup(tmap, chave_busca)
+                        // o prefixo ja e `msgstr "` (o Rust apagava o `msgstr` dele e
+                        // escrevia de novo, gerando ` "msgstr "trad"`: .po invalido)
+                        saida = saida + mstr.prefixo + _replace_todos(tr, "\"", "\\\"") + "\"" + eol
+                        alterou = true
+                        // msgstr de varias linhas ("..." nas linhas seguintes): a traducao
+                        // nova ja esta inteira, as continuacoes antigas saem
+                        while (k < ofs_array_len(linhas)) {
+                            forge cont = _aparar(ofs_array_get(linhas, k))
+                            if (ofs_str_len(cont) == 0 || ofs_str_char_at(cont, 0) != 34) { break }
+                            k++
+                        }
+                    } else {
+                        saida = saida + line + eol
+                    }
+                    continue
+                }
+                saida = saida + line + eol
+                continue
+            }
+            if (ofs_str_len(t) == 0 || ofs_str_char_at(t, 0) == 35) { saida = saida + line + eol; continue }
+            forge outl = line
+            if (ofs_str_eq(suf, ".dtl")) {
+                forge a = _re_attr_dtl(line)
+                if (a.ok) {
+                    if (textmap.has(tmap.indice, a.texto)) {
+                        outl = a.prefixo + a.extra + _mapa_lookup(tmap, a.texto) + a.extra2
+                        alterou = true
+                    }
+                } else {
+                    forge ch = _re_escolha(line)
+                    if (ch.ok) {
+                        if (textmap.has(tmap.indice, ch.texto)) { outl = ch.prefixo + _mapa_lookup(tmap, ch.texto); alterou = true }
+                    } else {
+                        forge is_cmd = _eh_cmd_dtl(t)
+                        forge sp = _re_speaker(line)
+                        if (sp.ok) {
+                            if (!is_cmd && textmap.has(tmap.indice, sp.texto)) { outl = sp.prefixo + _mapa_lookup(tmap, sp.texto); alterou = true }
+                        } else if (!is_cmd && ofs_str_len(t) > 1 && _tem_letra(t) && _find(t, "=", 0) < 0 && ofs_str_char_at(t, 0) != 91) {
+                            if (textmap.has(tmap.indice, t)) { outl = _indent(line) + _mapa_lookup(tmap, t); alterou = true }
+                        }
+                    }
+                }
+            } else if (ofs_str_eq(suf, ".dialogue")) {
+                if (!_eh_cmd_dialogue(t)) {
+                    forge txt_d = t
+                    forge pref = ""
+                    if (_comeca(txt_d, "- ")) { pref = "- "; txt_d = _aparar(ofs_str_substr(txt_d, 2, ofs_str_len(txt_d) - 2)) }
+                    if (textmap.has(tmap.indice, txt_d)) { outl = _indent(line) + pref + _mapa_lookup(tmap, txt_d); alterou = true }
+                }
+            } else if (ofs_str_eq(suf, ".tscn")) {
+                forge ts = _re_tscn(line)
+                if (ts.ok && textmap.has(tmap.indice, ts.texto)) { outl = ts.prefixo + _mapa_lookup(tmap, ts.texto) + _aparar(ts.sufixo); alterou = true }
+            } else if (ofs_str_eq(suf, ".json")) {
+                forge js = _re_json(line)
+                if (js.ok && textmap.has(tmap.indice, js.texto)) { outl = js.prefixo + _mapa_lookup(tmap, js.texto) + _aparar(js.sufixo); alterou = true }
+            } else if (ofs_str_eq(suf, ".cfg")) {
+                forge cf = _re_cfg(line)
+                if (cf.ok && textmap.has(tmap.indice, cf.texto)) { outl = cf.prefixo + _mapa_lookup(tmap, cf.texto) + _aparar(cf.sufixo); alterou = true }
+            } else if (ofs_str_eq(suf, ".txt")) {
+                if (textmap.has(tmap.indice, line)) { outl = _mapa_lookup(tmap, line); alterou = true }
+            }
+            saida = saida + outl + eol
+        }
+        if (!alterou) { return conteudo }
+        return saida
+    }
+}

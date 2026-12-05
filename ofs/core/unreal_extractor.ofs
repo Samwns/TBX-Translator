@@ -1,0 +1,939 @@
+// TBX Translator (OFS) - extrator de textos do Unreal Engine (.pak -> .locres).
+// Porte de src/unreal_extractor.rs e do leitor/gravador de .locres da crate
+// locres-rs 1.0.1 (que o Rust usa), aqui dentro do mesmo modulo.
+//
+// Desvios (ver CONTRATO.md, secao MOTORES):
+//   - tx/cancelled viram `motor` (tarefas.*); erros sao `throw`.
+//   - config: AppConfig vira pasta_traducao (string) + usar_pivo + tags_ignoradas.
+//   - walkdir/locres_rs viram `find` (process) e o leitor em OFS (locres_read/locres_write).
+//   - translation.json e escrito com a mesma formatacao do serde pretty; a leitura
+//     e feita com o json da stdlib sob a trava do api (pool global).
+//   - O JSON nao grava namespace vazio (o Rust grava "{}"); nao afeta a traducao.
+// TBX Translator (OFS) - leitor e gravador de .locres (Unreal Engine).
+// Porte da crate locres-rs 1.0.1 (src/locres.rs e src/locio.rs), o que o
+// src/unreal_extractor.rs usa. Versoes: 0 Legacy, 1 Compact, 2 Optimized (CRC32),
+// 3 CityHash (so leitura: a gravacao dessa versao precisa do CityHash, nao portado).
+//
+// Os arquivos sao lidos e escritos como BYTES (buffers crus): a tabela tem
+// inteiros de 32 bits com zeros, que o obsidian nao guarda.
+
+attach {utf8}
+attach {xenolith}
+attach {textmap}
+attach {strbuf}
+attach {process}
+attach {fs}
+attach {F:tarefas.ofs}
+attach {F:paths.ofs}
+attach {F:api.ofs}
+
+// uma linha de traducao: chave, traducao e o hash gravado no arquivo
+monolith LocresEntrada {
+    chave: obsidian
+    traducao: obsidian
+    hash: stone
+}
+
+// um namespace: nome e entradas (na ordem do arquivo)
+monolith LocresNamespace {
+    nome: obsidian
+    entradas: Array<LocresEntrada>
+    indice: stone        // textmap chave -> posicao em entradas
+}
+
+// arquivo inteiro
+monolith Locres {
+    versao: stone
+    namespaces: Array<LocresNamespace>
+    indice_ns: stone     // textmap nome -> posicao em namespaces
+}
+
+// cursor de leitura sobre o arquivo inteiro carregado
+monolith LocresCursor {
+    addr: stone
+    tamanho: stone
+    pos: stone
+}
+
+// buffer de escrita (bytes), cresce conforme preciso
+monolith LocresBuf {
+    addr: stone
+    len: stone
+    cap: stone
+}
+
+namespace unreal_extractor {
+
+    // ---------- memoria crua ----------
+
+    vein _alocar(n: stone) -> stone {
+        fracture {
+            forge p: *stone = ofs_alloc(n + 1)
+            return p as stone
+        }
+        return 0
+    }
+
+    vein _liberar(a: stone) -> void {
+        fracture {
+            ofs_free(a as *stone)
+        }
+    }
+
+    vein _byte(a: stone, i: stone) -> stone {
+        fracture {
+            forge p: *u8 = (a + i) as *u8
+            return (*p) as stone
+        }
+        return 0
+    }
+
+    vein _poe_byte(a: stone, i: stone, v: stone) -> void {
+        fracture {
+            forge p: *u8 = (a + i) as *u8
+            *p = v as u8
+        }
+    }
+
+    vein _xread(fd: stone, addr: stone, n: stone) -> stone {
+        fracture {
+            return xen_read(fd, addr as *stone, n)
+        }
+        return -1
+    }
+
+    vein _xwrite(fd: stone, addr: stone, n: stone) -> stone {
+        fracture {
+            return xen_write(fd, addr as *stone, n)
+        }
+        return -1
+    }
+
+    // le o arquivo inteiro para memoria; devolve o cursor (throw se falhar)
+    vein _carrega(caminho: obsidian) -> LocresCursor {
+        forge fd = xen_open(caminho, 0)
+        if (fd < 0) { throw "Não foi possível abrir " + caminho }
+        forge tam = xen_size(caminho)
+        forge c: LocresCursor
+        c.tamanho = tam
+        c.pos = 0
+        c.addr = _alocar(tam)
+        forge lidos = 0
+        while (lidos < tam) {
+            forge r = _xread(fd, c.addr + lidos, tam - lidos)
+            if (r <= 0) { break }
+            lidos = lidos + r
+        }
+        xen_close(fd)
+        if (lidos < tam) { throw "Falha ao ler " + caminho }
+        return c
+    }
+
+    // ---------- leitura (cursor) ----------
+
+    vein _ler_u8(c: LocresCursor) -> stone {
+        if (c.pos + 1 > c.tamanho) { throw "locres: fim inesperado do arquivo" }
+        forge v = _byte(c.addr, c.pos)
+        c.pos = c.pos + 1
+        return v
+    }
+
+    vein _ler_u32(c: LocresCursor) -> stone {
+        if (c.pos + 4 > c.tamanho) { throw "locres: fim inesperado do arquivo" }
+        forge v = _byte(c.addr, c.pos) + _byte(c.addr, c.pos + 1) * 256 + _byte(c.addr, c.pos + 2) * 65536 + _byte(c.addr, c.pos + 3) * 16777216
+        c.pos = c.pos + 4
+        return v
+    }
+
+    vein _ler_i32(c: LocresCursor) -> stone {
+        forge v = _ler_u32(c)
+        if (v >= 2147483648) { v = v - 4294967296 }
+        return v
+    }
+
+    vein _ler_u64(c: LocresCursor) -> stone {
+        forge baixo = _ler_u32(c)
+        forge alto = _ler_u32(c)
+        return baixo + alto * 4294967296
+    }
+
+    // FString: len > 0 ANSI/UTF-8; len < 0 UTF-16 (-len unidades); 0 vazio
+    vein _ler_texto(c: LocresCursor) -> obsidian {
+        forge n = _ler_i32(c)
+        if (n == 0) { return "" }
+        forge b = strbuf.create(16)
+        if (n > 0) {
+            if (c.pos + n > c.tamanho) { throw "locres: string alem do fim do arquivo" }
+            forge k = 0
+            while (k < n) {
+                forge ch = _byte(c.addr, c.pos + k)
+                if (ch != 0) { strbuf.append_char(b, ch) }
+                k++
+            }
+            c.pos = c.pos + n
+        } else {
+            forge unidades = 0 - n
+            if (c.pos + unidades * 2 > c.tamanho) { throw "locres: string UTF-16 alem do fim do arquivo" }
+            forge u = 0
+            while (u < unidades) {
+                forge lo = _byte(c.addr, c.pos + u * 2)
+                forge hi = _byte(c.addr, c.pos + u * 2 + 1)
+                forge un = lo + hi * 256
+                if (un >= 55296 && un <= 56319 && u + 1 < unidades) {
+                    forge lo2 = _byte(c.addr, c.pos + (u + 1) * 2)
+                    forge hi2 = _byte(c.addr, c.pos + (u + 1) * 2 + 1)
+                    forge un2 = lo2 + hi2 * 256
+                    if (un2 >= 56320 && un2 <= 57343) {
+                        forge cp = 65536 + (un - 55296) * 1024 + (un2 - 56320)
+                        _acrescenta_cp(b, cp)
+                        u = u + 2
+                        continue
+                    }
+                }
+                if (un >= 55296 && un <= 57343) { throw "locres: UTF-16 invalido (surrogate solto)" }
+                if (un != 0) { _acrescenta_cp(b, un) }
+                u++
+            }
+            c.pos = c.pos + unidades * 2
+        }
+        forge out = strbuf.to_obsidian(b)
+        strbuf.release(b)
+        return out
+    }
+
+    // acrescenta o code point `cp` ao strbuf, codificado em UTF-8
+    vein _acrescenta_cp(b: StrBuf, cp: stone) -> void {
+        if (cp < 128) {
+            strbuf.append_char(b, cp)
+        } else if (cp < 2048) {
+            strbuf.append_char(b, 192 + cp / 64)
+            strbuf.append_char(b, 128 + cp % 64)
+        } else if (cp < 65536) {
+            strbuf.append_char(b, 224 + cp / 4096)
+            strbuf.append_char(b, 128 + (cp / 64) % 64)
+            strbuf.append_char(b, 128 + cp % 64)
+        } else {
+            strbuf.append_char(b, 240 + cp / 262144)
+            strbuf.append_char(b, 128 + (cp / 4096) % 64)
+            strbuf.append_char(b, 128 + (cp / 64) % 64)
+            strbuf.append_char(b, 128 + cp % 64)
+        }
+    }
+
+    // ---------- leitura do arquivo .locres ----------
+
+    vein _tem_magic(c: LocresCursor) -> bool {
+        if (c.tamanho < 16) { return false }
+        forge m = _magic()
+        forge k = 0
+        while (k < 16) {
+            if (_byte(c.addr, k) != ofs_array_get(m, k)) { return false }
+            k++
+        }
+        return true
+    }
+
+    vein _magic() -> Array<stone> {
+        return [14, 20, 116, 117, 103, 74, 3, 252, 74, 21, 144, 157, 195, 55, 127, 27]
+    }
+
+    // insere ou troca a entrada (IndexMap::insert: troca o valor mantendo a posicao)
+    vein _insere_entrada(ns: LocresNamespace, chave: obsidian, traducao: obsidian, hash: stone) -> void {
+        forge pos = textmap.get(ns.indice, chave)
+        if (textmap.has(ns.indice, chave)) {
+            forge e = ofs_array_get(ns.entradas, pos)
+            e.traducao = traducao
+            e.hash = hash
+            ofs_array_set(ns.entradas, pos, e)
+            return
+        }
+        forge nova: LocresEntrada
+        nova.chave = chave
+        nova.traducao = traducao
+        nova.hash = hash
+        textmap.set(ns.indice, chave, ofs_array_len(ns.entradas))
+        ofs_array_push(ns.entradas, nova)
+    }
+
+    vein _insere_namespace(loc: Locres, ns: LocresNamespace) -> void {
+        if (textmap.has(loc.indice_ns, ns.nome)) {
+            ofs_array_set(loc.namespaces, textmap.get(loc.indice_ns, ns.nome), ns)
+            return
+        }
+        textmap.set(loc.indice_ns, ns.nome, ofs_array_len(loc.namespaces))
+        ofs_array_push(loc.namespaces, ns)
+    }
+
+    // le o .locres (locres_rs::locres::read). Throw se o arquivo nao for valido.
+    vein locres_read(caminho: obsidian) -> Locres {
+        forge c = _carrega(caminho)
+        forge loc: Locres
+        loc.namespaces = []
+        loc.indice_ns = textmap.new()
+        forge versao = 0
+        if (_tem_magic(c)) {
+            c.pos = 16
+            versao = _ler_u8(c)
+            if (versao > 3) { throw "locres: versao invalida " + ofs_stone_to_obsidian(versao) }
+        }
+        loc.versao = versao
+
+        forge strings: Array<obsidian> = []
+        if (versao == 0) {
+            c.pos = 0
+        } else {
+            forge offset = _ler_u64(c)
+            c.pos = offset
+            forge n_str = _ler_u32(c)
+            forge k = 0
+            while (k < n_str) {
+                ofs_array_push(strings, _ler_texto(c))
+                if (versao >= 2) { _ler_u32(c) }
+                k++
+            }
+            c.pos = 25
+        }
+
+        if (versao >= 2) { _ler_u32(c) }
+        forge n_ns = _ler_u32(c)
+        forge i = 0
+        while (i < n_ns) {
+            if (versao >= 2) { _ler_u32(c) }
+            forge nome = _ler_texto(c)
+            forge n_chaves = _ler_u32(c)
+            forge ns: LocresNamespace
+            ns.nome = nome
+            ns.entradas = []
+            ns.indice = textmap.new()
+            forge j = 0
+            while (j < n_chaves) {
+                if (versao >= 2) { _ler_u32(c) }
+                forge chave = _ler_texto(c)
+                forge hash = _ler_u32(c)
+                forge traducao = ""
+                if (versao == 0) {
+                    traducao = _ler_texto(c)
+                } else {
+                    forge idx = _ler_u32(c)
+                    if (idx >= ofs_array_len(strings)) {
+                        throw "String table index " + ofs_stone_to_obsidian(idx) + " out of bounds"
+                    }
+                    traducao = ofs_array_get(strings, idx)
+                }
+                _insere_entrada(ns, chave, traducao, hash)
+                j++
+            }
+            _insere_namespace(loc, ns)
+            i++
+        }
+        return loc
+    }
+
+    // ---------- escrita: buffer de bytes ----------
+
+    vein _buf_novo(cap: stone) -> LocresBuf {
+        forge b: LocresBuf
+        b.cap = cap
+        b.len = 0
+        b.addr = _alocar(cap)
+        return b
+    }
+
+    // garante espaco para `extra` bytes a mais
+    vein _buf_garante(b: LocresBuf, extra: stone) -> void {
+        if (b.len + extra <= b.cap) { return }
+        forge novo_cap = b.cap * 2
+        if (novo_cap < b.len + extra) { novo_cap = b.len + extra }
+        forge novo = _alocar(novo_cap)
+        forge i = 0
+        while (i < b.len) {
+            _poe_byte(novo, i, _byte(b.addr, i))
+            i++
+        }
+        _liberar(b.addr)
+        b.addr = novo
+        b.cap = novo_cap
+    }
+
+    vein _buf_u8(b: LocresBuf, v: stone) -> void {
+        _buf_garante(b, 1)
+        _poe_byte(b.addr, b.len, v % 256)
+        b.len = b.len + 1
+    }
+
+    vein _buf_u32(b: LocresBuf, v: stone) -> void {
+        forge x = v
+        if (x < 0) { x = x + 4294967296 }
+        _buf_garante(b, 4)
+        forge i = 0
+        while (i < 4) {
+            _poe_byte(b.addr, b.len + i, x % 256)
+            x = x / 256
+            i++
+        }
+        b.len = b.len + 4
+    }
+
+    vein _buf_u64(b: LocresBuf, v: stone) -> void {
+        _buf_u32(b, v % 4294967296)
+        _buf_u32(b, v / 4294967296)
+    }
+
+    // grava u64 numa posicao ja escrita (o offset da tabela de strings)
+    vein _buf_poe_u64(b: LocresBuf, pos: stone, v: stone) -> void {
+        forge x = v
+        forge i = 0
+        while (i < 8) {
+            _poe_byte(b.addr, pos + i, x % 256)
+            x = x / 256
+            i++
+        }
+    }
+
+    vein _buf_zeros(b: LocresBuf, n: stone) -> void {
+        forge i = 0
+        while (i < n) {
+            _buf_u8(b, 0)
+            i++
+        }
+    }
+
+    vein _buf_salva(b: LocresBuf, caminho: obsidian) -> void {
+        forge fd = xen_open(caminho, 1)
+        if (fd < 0) { throw "Failed to write " + caminho }
+        forge feito = 0
+        while (feito < b.len) {
+            forge r = _xwrite(fd, b.addr + feito, b.len - feito)
+            if (r <= 0) { xen_close(fd); throw "Failed to write " + caminho }
+            feito = feito + r
+        }
+        xen_close(fd)
+    }
+
+    // ---------- strings (write_string) ----------
+
+    vein _e_ascii(s: obsidian) -> bool {
+        forge n = ofs_str_len(s)
+        forge i = 0
+        while (i < n) {
+            if (ofs_str_char_at(s, i) >= 128) { return false }
+            i++
+        }
+        return true
+    }
+
+    // unidades UTF-16 (LE) do texto, com pares substitutos
+    vein _unidades_utf16(s: obsidian) -> Array<stone> {
+        forge out: Array<stone> = []
+        forge n = ofs_str_len(s)
+        forge i = 0
+        while (i < n) {
+            forge cp = utf8.cp_at(s, i)
+            if (cp < 0) { cp = 65533 }
+            if (cp >= 65536) {
+                forge v = cp - 65536
+                ofs_array_push(out, 55296 + v / 1024)
+                ofs_array_push(out, 56320 + v % 1024)
+            } else {
+                ofs_array_push(out, cp)
+            }
+            i = utf8.next(s, i)
+        }
+        return out
+    }
+
+    // write_string: ASCII quando !unicode e ASCII; senao UTF-16 com tamanho negativo
+    vein _buf_texto(b: LocresBuf, s: obsidian, unicode: bool) -> void {
+        if (!unicode && _e_ascii(s)) {
+            _buf_u32(b, ofs_str_len(s) + 1)
+            forge n = ofs_str_len(s)
+            _buf_garante(b, n + 1)
+            forge i = 0
+            while (i < n) {
+                _poe_byte(b.addr, b.len + i, ofs_str_char_at(s, i))
+                i++
+            }
+            b.len = b.len + n
+            _buf_u8(b, 0)
+            return
+        }
+        forge unid = _unidades_utf16(s)
+        forge n_un = ofs_array_len(unid)
+        _buf_u32(b, 0 - (n_un + 1))
+        forge k = 0
+        while (k < n_un) {
+            _buf_u8(b, ofs_array_get(unid, k) % 256)
+            _buf_u8(b, ofs_array_get(unid, k) / 256)
+            k++
+        }
+        _buf_u8(b, 0)
+        _buf_u8(b, 0)
+    }
+
+    // ---------- hash CRC32 (hash_crc32: 4 bytes por caractere, byte e zeros) ----------
+
+    vein _crc_byte(crc: stone, x: stone) -> stone {
+        forge c = crc ^ x
+        forge k = 0
+        while (k < 8) {
+            if (c % 2 == 1) {
+                c = (c / 2) ^ 3988292384
+            } else {
+                c = c / 2
+            }
+            k++
+        }
+        return c
+    }
+
+    vein hash_crc32(s: obsidian) -> stone {
+        forge crc = 4294967295
+        forge n = ofs_str_len(s)
+        forge i = 0
+        while (i < n) {
+            forge b = ofs_str_char_at(s, i)
+            crc = _crc_byte(crc, b)
+            crc = _crc_byte(crc, 0)
+            crc = _crc_byte(crc, 0)
+            crc = _crc_byte(crc, 0)
+            i++
+        }
+        return 4294967295 - crc
+    }
+
+    // ---------- escrita do arquivo ----------
+
+    // grava o .locres (locres_rs::locres::write); a versao vem do proprio Locres
+    vein locres_write(caminho: obsidian, loc: Locres) -> void {
+        forge versao = loc.versao
+        if (versao == 3) { throw "gravação de .locres CityHash não portada (use a versao 2 ou 1)" }
+        forge b = _buf_novo(65536)
+        if (versao >= 1) {
+            forge m = _magic()
+            forge k = 0
+            while (k < 16) {
+                _buf_u8(b, ofs_array_get(m, k))
+                k++
+            }
+            _buf_u8(b, versao)
+            _buf_zeros(b, 8)
+        }
+
+        // tabela de strings: traducoes unicas, na ordem da primeira aparicao
+        forge smap = textmap.new()
+        forge svals: Array<obsidian> = []
+        forge scount: Array<stone> = []
+        forge total_chaves = 0
+        forge i = 0
+        while (i < ofs_array_len(loc.namespaces)) {
+            forge ns = ofs_array_get(loc.namespaces, i)
+            forge j = 0
+            while (j < ofs_array_len(ns.entradas)) {
+                forge e = ofs_array_get(ns.entradas, j)
+                total_chaves++
+                if (!textmap.has(smap, e.traducao)) {
+                    textmap.set(smap, e.traducao, ofs_array_len(svals))
+                    ofs_array_push(svals, e.traducao)
+                    ofs_array_push(scount, 1)
+                } else {
+                    forge idx_s = textmap.get(smap, e.traducao)
+                    ofs_array_set(scount, idx_s, ofs_array_get(scount, idx_s) + 1)
+                }
+                j++
+            }
+            i++
+        }
+
+        if (versao == 0) {
+            _buf_u32(b, ofs_array_len(loc.namespaces))
+            i = 0
+            while (i < ofs_array_len(loc.namespaces)) {
+                forge ns2 = ofs_array_get(loc.namespaces, i)
+                _buf_texto(b, ns2.nome, true)
+                _buf_u32(b, ofs_array_len(ns2.entradas))
+                forge j2 = 0
+                while (j2 < ofs_array_len(ns2.entradas)) {
+                    forge e2 = ofs_array_get(ns2.entradas, j2)
+                    _buf_texto(b, e2.chave, false)
+                    _buf_u32(b, e2.hash)
+                    _buf_texto(b, e2.traducao, false)
+                    j2++
+                }
+                i++
+            }
+            _buf_salva(b, caminho)
+            return
+        }
+
+        if (versao >= 2) { _buf_u32(b, total_chaves) }
+        _buf_u32(b, ofs_array_len(loc.namespaces))
+        i = 0
+        while (i < ofs_array_len(loc.namespaces)) {
+            forge ns3 = ofs_array_get(loc.namespaces, i)
+            if (versao == 2) { _buf_u32(b, hash_crc32(ns3.nome)) }
+            _buf_texto(b, ns3.nome, false)
+            _buf_u32(b, ofs_array_len(ns3.entradas))
+            forge j3 = 0
+            while (j3 < ofs_array_len(ns3.entradas)) {
+                forge e3 = ofs_array_get(ns3.entradas, j3)
+                if (versao == 2) { _buf_u32(b, hash_crc32(e3.chave)) }
+                _buf_texto(b, e3.chave, false)
+                _buf_u32(b, e3.hash)
+                _buf_u32(b, textmap.get(smap, e3.traducao))
+                j3++
+            }
+            i++
+        }
+
+        // tabela de strings no fim; o offset vai no cabecalho (posicao 17)
+        forge tmp = b.len
+        _buf_poe_u64(b, 17, tmp)
+        _buf_u32(b, ofs_array_len(svals))
+        i = 0
+        while (i < ofs_array_len(svals)) {
+            _buf_texto(b, ofs_array_get(svals, i), false)
+            if (versao >= 2) { _buf_u32(b, ofs_array_get(scount, i)) }
+            i++
+        }
+        _buf_salva(b, caminho)
+        _liberar(b.addr)
+    }
+
+    // ---------- pasta de saida e ferramentas ----------
+
+    // TBX_Workspace_<pasta> ao lado do executavel (output_folder)
+    vein output_folder(exe_path: obsidian, pasta_traducao: obsidian, _lang_code: obsidian) -> obsidian {
+        return paths.pai(exe_path) + "/TBX_Workspace_" + pasta_traducao
+    }
+
+    vein _repak() -> obsidian {
+        if (paths.eh_arquivo("assets/bin/repak-linux")) { return "assets/bin/repak-linux" }
+        return "repak"
+    }
+
+    // arquivos (recursivo) de uma pasta, por `find`
+    vein _arquivos(pasta: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        return fs.walk(pasta)
+    }
+
+    vein _extensao_de(p: obsidian) -> obsidian {
+        forge n = ofs_str_len(p)
+        forge i = n - 1
+        while (i > 0) {
+            if (ofs_str_char_at(p, i) == 46) { return ofs_str_substr(p, i + 1, n - i - 1) }
+            if (ofs_str_char_at(p, i) == 47) { return "" }
+            i--
+        }
+        return ""
+    }
+
+    // caminho relativo a `base` ("base/x/y" -> "x/y")
+    vein _relativo(base: obsidian, p: obsidian) -> obsidian {
+        if (ofs_str_len(p) > ofs_str_len(base) && ofs_str_eq(ofs_str_substr(p, 0, ofs_str_len(base)), base)) {
+            return ofs_str_substr(p, ofs_str_len(base) + 1, ofs_str_len(p) - ofs_str_len(base) - 1)
+        }
+        return p
+    }
+
+    // texto JSON no formato do serde_json::to_string_pretty (2 espacos)
+    vein _json_texto(s: obsidian) -> obsidian {
+        forge out = "\""
+        forge n = ofs_str_len(s)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (c == 34) { out = out + "\\\"" }
+            else if (c == 92) { out = out + "\\\\" }
+            else if (c == 10) { out = out + "\\n" }
+            else if (c == 13) { out = out + "\\r" }
+            else if (c == 9) { out = out + "\\t" }
+            else if (c < 32) { out = out + "\\u00" + _hex2(c) }
+            else { out = out + ofs_str_substr(s, i, 1) }
+            i++
+        }
+        return out + "\""
+    }
+
+    vein _hex2(c: stone) -> obsidian {
+        forge d = "0123456789abcdef"
+        return ofs_str_substr(d, c / 16, 1) + ofs_str_substr(d, c % 16, 1)
+    }
+
+    // ---------- extracao ----------
+
+    vein extract_texts(game_path: obsidian, _folder_name: obsidian, source_lang: obsidian, target_lang: obsidian, threads: stone, api_engine: obsidian, _overwrite: bool, pasta_traducao: obsidian, usar_pivo: bool, tags_ignoradas: Array<obsidian>, motor: stone) -> void {
+        api.preparar()
+        forge base = paths.pai(game_path)
+
+        // maior .pak do jogo, sem engine/thirdparty
+        forge arquivos = _arquivos(base)
+        forge pak = ""
+        forge maior = 0
+        forge k = 0
+        while (k < ofs_array_len(arquivos)) {
+            forge f = ofs_array_get(arquivos, k)
+            k++
+            if (!ofs_str_eq(_extensao_de(f), "pak")) { continue }
+            forge baixo = utf8.lower(f)
+            if (ofs_str_contains(baixo, "engine") || ofs_str_contains(baixo, "thirdparty")) { continue }
+            forge tam = xen_size(f)
+            if (tam > maior) {
+                maior = tam
+                pak = f
+            }
+        }
+        if (ofs_str_len(pak) == 0) { throw "Could not find game .pak file" }
+
+        forge out_dir = output_folder(game_path, pasta_traducao, target_lang)
+        if (!paths.criar_pasta(out_dir)) { throw "não foi possível criar " + out_dir }
+
+        forge repak = _repak()
+        tarefas.log(motor, "[Unreal] Extraindo pak com: " + repak)
+        tarefas.progresso(motor, 0, 100)
+        forge r = process.run(repak, ["unpack", pak, "-o", out_dir, "-q"])
+        if (r.exit_code != 0) { throw "repak unpack failed: " + r.stderr }
+        if (tarefas.cancelado(motor)) { throw "Cancelado pelo usuário" }
+
+        tarefas.log(motor, "[Unreal] Extração concluída. Lendo arquivos .locres...")
+
+        // todas as entradas, na ordem de leitura (arquivo, namespace, chave, texto)
+        forge ent_arq: Array<obsidian> = []
+        forge ent_ns: Array<obsidian> = []
+        forge ent_chave: Array<obsidian> = []
+        forge ent_trad: Array<obsidian> = []
+        forge todos = _arquivos(out_dir)
+        k = 0
+        while (k < ofs_array_len(todos)) {
+            forge f2 = ofs_array_get(todos, k)
+            k++
+            if (!ofs_str_eq(_extensao_de(f2), "locres")) { continue }
+            forge lido_ok = true
+            forge loc: Locres
+            tremor {
+                loc = locres_read(f2)
+            } catch (e: obsidian) {
+                lido_ok = false
+            }
+            if (!lido_ok) { continue }
+            forge rel = _relativo(out_dir, f2)
+            forge a = 0
+            while (a < ofs_array_len(loc.namespaces)) {
+                forge ns = ofs_array_get(loc.namespaces, a)
+                forge b = 0
+                while (b < ofs_array_len(ns.entradas)) {
+                    forge e = ofs_array_get(ns.entradas, b)
+                    ofs_array_push(ent_arq, rel)
+                    ofs_array_push(ent_ns, ns.nome)
+                    ofs_array_push(ent_chave, e.chave)
+                    ofs_array_push(ent_trad, e.traducao)
+                    b++
+                }
+                a++
+            }
+        }
+
+        forge total = ofs_array_len(ent_trad)
+        if (total == 0) { throw "Nenhum texto .locres encontrado para traduzir." }
+        tarefas.log(motor, "[Unreal] " + ofs_stone_to_obsidian(total) + " linhas encontradas. Iniciando tradução...")
+
+        // traducao em blocos de 100 (fallback: o texto original)
+        forge tamanho_bloco = 100
+        forge traduzidos_total = 0
+        forge inicio = 0
+        forge originais: Array<obsidian> = []
+        k = 0
+        while (k < total) {
+            ofs_array_push(originais, ofs_array_get(ent_trad, k))
+            k++
+        }
+        while (inicio < total) {
+            if (tarefas.cancelado(motor)) { throw "Cancelado" }
+            forge fim = inicio + tamanho_bloco
+            if (fim > total) { fim = total }
+            forge bloco: Array<obsidian> = []
+            k = inicio
+            while (k < fim) {
+                ofs_array_push(bloco, ofs_array_get(originais, k))
+                k++
+            }
+            forge trad_bloco: Array<obsidian> = []
+            tremor {
+                trad_bloco = api.translate_batch_concurrent(bloco, source_lang, target_lang, threads, usar_pivo, tags_ignoradas)
+            } catch (e: obsidian) {
+                trad_bloco = bloco
+            }
+            k = 0
+            while (k < ofs_array_len(trad_bloco) && inicio + k < total) {
+                ofs_array_set(ent_trad, inicio + k, ofs_array_get(trad_bloco, k))
+                k++
+            }
+            traduzidos_total = traduzidos_total + (fim - inicio)
+            tarefas.progresso(motor, traduzidos_total, total)
+            inicio = fim
+        }
+
+        _grava_json(out_dir, ent_arq, ent_ns, ent_chave, ent_trad)
+        tarefas.log(motor, "[Unreal] Tradução completa! " + ofs_stone_to_obsidian(traduzidos_total) + " textos processados.")
+        tarefas.fim(motor, "Tradução extraída e traduzida (Unreal)")
+    }
+
+    // translation.json: arquivo -> namespace -> chave -> texto (ordem de insercao)
+    vein _grava_json(out_dir: obsidian, arq: Array<obsidian>, ns: Array<obsidian>, chave: Array<obsidian>, trad: Array<obsidian>) -> void {
+        forge n = ofs_array_len(arq)
+        forge out = ""
+        forge primeiro_arq = true
+        forge i = 0
+        while (i < n) {
+            forge arquivo = ofs_array_get(arq, i)
+            if (primeiro_arq) { out = out + "{\n" } else { out = out + ",\n" }
+            primeiro_arq = false
+            out = out + "  " + _json_texto(arquivo) + ": {\n"
+            forge primeiro_ns = true
+            while (i < n && ofs_str_eq(ofs_array_get(arq, i), arquivo)) {
+                forge nome_ns = ofs_array_get(ns, i)
+                if (primeiro_ns) { out = out + "    " } else { out = out + ",\n    " }
+                primeiro_ns = false
+                out = out + _json_texto(nome_ns) + ": {\n"
+                forge primeiro_c = true
+                while (i < n && ofs_str_eq(ofs_array_get(arq, i), arquivo) && ofs_str_eq(ofs_array_get(ns, i), nome_ns)) {
+                    if (primeiro_c) { out = out + "      " } else { out = out + ",\n      " }
+                    primeiro_c = false
+                    out = out + _json_texto(ofs_array_get(chave, i)) + ": " + _json_texto(ofs_array_get(trad, i))
+                    i++
+                }
+                out = out + "\n    }"
+            }
+            out = out + "\n  }"
+        }
+        if (n == 0) { out = "{}" } else { out = out + "\n}" }
+        fs.write(out_dir + "/translation.json", out)
+    }
+
+    // ---------- injecao ----------
+
+    // pasta_traducao: a mesma da extracao (o Rust lia TBX_Workspace_Unreal_Trans fixo e nao
+    // achava o translation.json quando a pasta configurada era outra)
+    vein start_injection(exe_path: obsidian, lang_code: obsidian, pasta_traducao: obsidian = "Unreal_Trans") -> void {
+        forge out_dir = output_folder(exe_path, pasta_traducao, lang_code)
+        forge json_path = out_dir + "/translation.json"
+        if (!fs.exists(json_path)) { throw "translation.json not found! Run extraction first." }
+
+        // le o json (sob a trava compartilhada do json)
+        forge arq: Array<obsidian> = []
+        forge ns: Array<obsidian> = []
+        forge chave: Array<obsidian> = []
+        forge trad: Array<obsidian> = []
+        forge texto = fs.read(json_path)
+        forge lk = api._trava_json()
+        lk.lock()
+        forge raiz = json.parse(texto)
+        if (raiz >= 0 && json.is_obj(raiz)) {
+            forge arqs = json.keys(raiz)
+            forge a = 0
+            while (a < ofs_array_len(arqs)) {
+                forge rel = ofs_array_get(arqs, a)
+                forge fobj = json.get(raiz, rel)
+                if (fobj >= 0 && json.is_obj(fobj)) {
+                    forge nss = json.keys(fobj)
+                    forge b = 0
+                    while (b < ofs_array_len(nss)) {
+                        forge nome_ns2 = ofs_array_get(nss, b)
+                        forge nsobj = json.get(fobj, nome_ns2)
+                        if (nsobj >= 0 && json.is_obj(nsobj)) {
+                            forge chs = json.keys(nsobj)
+                            forge c = 0
+                            while (c < ofs_array_len(chs)) {
+                                forge ch = ofs_array_get(chs, c)
+                                forge v = json.get(nsobj, ch)
+                                if (v >= 0 && json.is_str(v)) {
+                                    ofs_array_push(arq, rel)
+                                    ofs_array_push(ns, nome_ns2)
+                                    ofs_array_push(chave, ch)
+                                    ofs_array_push(trad, json.as_str(v))
+                                }
+                                c++
+                            }
+                        }
+                        b++
+                    }
+                }
+                a++
+            }
+        }
+        json.reset()
+        lk.unlock()
+        if (raiz < 0) { throw "translation.json inválido" }
+
+        forge patch_dir = out_dir + "/TBX_Patch"
+        if (paths.existe(patch_dir)) { paths.remover_pasta(patch_dir) }
+        if (!paths.criar_pasta(patch_dir)) { throw "não foi possível criar " + patch_dir }
+
+        forge modificados = 0
+        forge n = ofs_array_len(arq)
+        forge i = 0
+        while (i < n) {
+            forge rel_arq = ofs_array_get(arq, i)
+            // um arquivo por vez: pula as entradas do mesmo arquivo
+            forge fim_arq = i
+            while (fim_arq < n && ofs_str_eq(ofs_array_get(arq, fim_arq), rel_arq)) { fim_arq++ }
+            forge orig = out_dir + "/" + rel_arq
+            if (!paths.eh_arquivo(orig)) {
+                i = fim_arq
+                continue
+            }
+            forge lido_ok = true
+            forge loc: Locres
+            tremor {
+                loc = locres_read(orig)
+            } catch (e: obsidian) {
+                lido_ok = false
+            }
+            if (!lido_ok) {
+                i = fim_arq
+                continue
+            }
+            forge mudou = false
+            forge j = i
+            while (j < fim_arq) {
+                forge pos_ns = textmap.get(loc.indice_ns, ofs_array_get(ns, j))
+                if (textmap.has(loc.indice_ns, ofs_array_get(ns, j))) {
+                    forge nsl = ofs_array_get(loc.namespaces, pos_ns)
+                    if (textmap.has(nsl.indice, ofs_array_get(chave, j))) {
+                        forge pos_e = textmap.get(nsl.indice, ofs_array_get(chave, j))
+                        forge ent = ofs_array_get(nsl.entradas, pos_e)
+                        forge t_novo = ofs_array_get(trad, j)
+                        if (!ofs_str_eq(ent.traducao, t_novo) && ofs_str_len(_aparar(t_novo)) > 0) {
+                            ent.traducao = t_novo
+                            ofs_array_set(nsl.entradas, pos_e, ent)
+                            mudou = true
+                        }
+                    }
+                }
+                j++
+            }
+            if (mudou) {
+                forge saida = patch_dir + "/" + rel_arq
+                paths.criar_pasta(paths.pai(saida))
+                locres_write(saida, loc)
+                modificados++
+            }
+            i = fim_arq
+        }
+
+        if (modificados == 0) { throw "Nenhum arquivo .locres foi modificado (tradução vazia?)." }
+
+        forge patch_pak = paths.pai(exe_path) + "/TBX_Patch_P.pak"
+        forge r2 = process.run(_repak(), ["pack", patch_dir, patch_pak])
+        if (r2.exit_code != 0) { throw "repak pack failed with status: " + ofs_stone_to_obsidian(r2.exit_code) }
+    }
+
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && (ofs_str_char_at(s, a) == 32 || ofs_str_char_at(s, a) == 10 || ofs_str_char_at(s, a) == 13 || ofs_str_char_at(s, a) == 9)) { a++ }
+        forge b = n
+        while (b > a && (ofs_str_char_at(s, b - 1) == 32 || ofs_str_char_at(s, b - 1) == 10 || ofs_str_char_at(s, b - 1) == 13 || ofs_str_char_at(s, b - 1) == 9)) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+}

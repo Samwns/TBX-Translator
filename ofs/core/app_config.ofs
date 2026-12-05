@@ -1,0 +1,301 @@
+// TBX Translator (OFS) - configuracao do aplicativo.
+// Porte de src/app_config.rs. Mesmos campos (com o nome do campo Rust como chave JSON).
+//
+// Arquivo: <pasta de config>/config.json, onde a pasta e:
+//   TBX_CONFIG_DIR (se definida; usada pelos testes), senao APPDATA\tbx-translator (Windows),
+//   senao $XDG_CONFIG_HOME/tbx-translator, senao ~/.config/tbx-translator.
+// Se o config.json nao existe e ha o antigo ~/.tbx-translator/config.properties (Rust), ele e lido.
+//
+//   forge cfg = app_config.carregar()       // padroes quando nao ha arquivo
+//   app_config.salvar(cfg)                  // grava o JSON (true se gravou)
+//   app_config.copiar(cfg)                  // copia independente (para threads)
+//
+// Observacao: json.* e um pool global sem trava; estas funcoes so o usam na thread principal.
+
+attach {json}
+attach {fs}
+attach {process}
+
+// Espelho da struct AppConfig do Rust (mesmos campos e mesmos padroes).
+monolith AppConfig {
+    caminho_jogo_renpy: obsidian
+    caminho_jogo_unity: obsidian
+    caminho_jogo_godot: obsidian
+    caminho_jogo_unreal: obsidian
+    pasta_traducao: obsidian
+    idioma_origem: obsidian
+    idioma_alvo: obsidian
+    motor_api: obsidian
+    modo_jogo: obsidian
+    usar_multi_trad: bool
+    manter_estrutura_original: bool
+    preservar_nomes_renpy: bool
+    traduzir_nomes_personagens_renpy: bool
+    threads_ativas: stone
+    usa_tags_personalizadas: bool
+    usa_tags_jogo: bool
+    usar_traducao_pivo: bool
+    efeitos_sonoros: bool
+    ui_language: obsidian
+    ultima_versao_exibida: obsidian
+    godot_injection_mode: obsidian
+    godot_force_locale: obsidian
+    theme_id: obsidian
+    usar_bepinex_6: bool
+    substituir_todas_fontes_unity: bool
+    unreal_injection_mode: obsidian
+}
+
+namespace app_config {
+    // Rotulos dos motores de traducao (ApiEngine::label do Rust), na ordem de ApiEngine::ALL.
+    forge MOTORES_API: Array<obsidian> = ["API Google (legacy)", "API Google", "MyMemory", "LibreTranslate", "DeepL Free"];
+    // Valores de godot_injection_mode e de unreal_injection_mode (mesmas strings do Rust).
+    forge GODOT_MODOS: Array<obsidian> = ["auto", "force_slot", "direct_patch"];
+    forge UNREAL_MODOS: Array<obsidian> = ["static", "dynamic"];
+
+    // Padroes iguais aos de AppConfig::default() do Rust.
+    vein padrao() -> AppConfig {
+        forge c: AppConfig;
+        c.caminho_jogo_renpy = "";
+        c.caminho_jogo_unity = "";
+        c.caminho_jogo_godot = "";
+        c.caminho_jogo_unreal = "";
+        c.pasta_traducao = "portuguese";
+        c.idioma_origem = "Detectar Automaticamente";
+        c.idioma_alvo = "Portuguese";
+        c.motor_api = "Google Translator";
+        c.modo_jogo = "renpy";
+        c.usar_multi_trad = true;
+        c.manter_estrutura_original = true;
+        c.preservar_nomes_renpy = true;
+        c.traduzir_nomes_personagens_renpy = false;
+        c.threads_ativas = 3;
+        c.usa_tags_personalizadas = true;
+        c.usa_tags_jogo = true;
+        c.usar_traducao_pivo = false;
+        c.efeitos_sonoros = true;
+        c.ui_language = "pt_BR";
+        c.ultima_versao_exibida = "";
+        c.godot_injection_mode = "auto";
+        c.godot_force_locale = "en";
+        c.theme_id = "catppuccin_mocha";
+        c.usar_bepinex_6 = false;
+        c.substituir_todas_fontes_unity = false;
+        c.unreal_injection_mode = "static";
+        return c;
+    }
+
+    // Copia os campos de origem para destino (destino ja existe; passado por referencia).
+    vein copiar_em(o: AppConfig, c: AppConfig) -> void {
+        c.caminho_jogo_renpy = o.caminho_jogo_renpy;
+        c.caminho_jogo_unity = o.caminho_jogo_unity;
+        c.caminho_jogo_godot = o.caminho_jogo_godot;
+        c.caminho_jogo_unreal = o.caminho_jogo_unreal;
+        c.pasta_traducao = o.pasta_traducao;
+        c.idioma_origem = o.idioma_origem;
+        c.idioma_alvo = o.idioma_alvo;
+        c.motor_api = o.motor_api;
+        c.modo_jogo = o.modo_jogo;
+        c.usar_multi_trad = o.usar_multi_trad;
+        c.manter_estrutura_original = o.manter_estrutura_original;
+        c.preservar_nomes_renpy = o.preservar_nomes_renpy;
+        c.traduzir_nomes_personagens_renpy = o.traduzir_nomes_personagens_renpy;
+        c.threads_ativas = o.threads_ativas;
+        c.usa_tags_personalizadas = o.usa_tags_personalizadas;
+        c.usa_tags_jogo = o.usa_tags_jogo;
+        c.usar_traducao_pivo = o.usar_traducao_pivo;
+        c.efeitos_sonoros = o.efeitos_sonoros;
+        c.ui_language = o.ui_language;
+        c.ultima_versao_exibida = o.ultima_versao_exibida;
+        c.godot_injection_mode = o.godot_injection_mode;
+        c.godot_force_locale = o.godot_force_locale;
+        c.theme_id = o.theme_id;
+        c.usar_bepinex_6 = o.usar_bepinex_6;
+        c.substituir_todas_fontes_unity = o.substituir_todas_fontes_unity;
+        c.unreal_injection_mode = o.unreal_injection_mode;
+    }
+
+    // Copia independente (para threads).
+    vein copiar(o: AppConfig) -> AppConfig {
+        forge c: AppConfig;
+        copiar_em(o, c);
+        return c;
+    }
+
+    // Carrega o config do disco para o objeto destino (sem reatribuir a variavel global).
+    vein carregar_em(c: AppConfig) -> void {
+        copiar_em(carregar(), c);
+    }
+
+    // Pasta de configuracao do usuario (sem barra final).
+    vein pasta() -> obsidian {
+        forge d = env.get("TBX_CONFIG_DIR");
+        if (ofs_str_len(d) > 0) { return d; }
+        forge appdata = env.get("APPDATA");
+        if (ofs_str_len(appdata) > 0) { return appdata + "/tbx-translator"; }
+        forge xdg = env.get("XDG_CONFIG_HOME");
+        if (ofs_str_len(xdg) > 0) { return xdg + "/tbx-translator"; }
+        forge home = env.get("HOME");
+        if (ofs_str_len(home) == 0) { home = "."; }
+        return home + "/.config/tbx-translator";
+    }
+
+    vein arquivo() -> obsidian { return pasta() + "/config.json"; }
+
+    // Pasta do config antigo (Rust): ~/.tbx-translator
+    vein arquivo_antigo() -> obsidian {
+        forge home = env.get("HOME");
+        if (ofs_str_len(home) == 0) { home = "."; }
+        return home + "/.tbx-translator/config.properties";
+    }
+
+    vein _str(o: stone, k: obsidian, def: obsidian) -> obsidian {
+        forge id = json.get(o, k);
+        if (id < 0) { return def; }
+        if (!json.is_str(id)) { return def; }
+        return json.as_str(id);
+    }
+
+    vein _bool(o: stone, k: obsidian, def: bool) -> bool {
+        forge id = json.get(o, k);
+        if (id < 0) { return def; }
+        if (!json.is_bool(id)) { return def; }
+        return json.as_bool(id);
+    }
+
+    vein _num(o: stone, k: obsidian, def: stone) -> stone {
+        forge id = json.get(o, k);
+        if (id < 0) { return def; }
+        if (!json.is_num(id)) { return def; }
+        return json.as_int(id);
+    }
+
+    // Le um config.properties antigo (chave=valor, nomes camelCase do Rust) para o mesmo modelo.
+    vein _props_linha(c: AppConfig, k: obsidian, v: obsidian) -> void {
+        if (k == "caminhoJogoRenpy") { c.caminho_jogo_renpy = v; }
+        if (k == "caminhoJogoUnity") { c.caminho_jogo_unity = v; }
+        if (k == "caminhoJogoGodot") { c.caminho_jogo_godot = v; }
+        if (k == "caminhoJogoUnreal") { c.caminho_jogo_unreal = v; }
+        if (k == "pastaTraducao") { c.pasta_traducao = v; }
+        if (k == "idiomaOrigem") { c.idioma_origem = v; }
+        if (k == "idiomaAlvo") { c.idioma_alvo = v; }
+        if (k == "motorApi") { c.motor_api = v; }
+        if (k == "modoJogo") { c.modo_jogo = v; }
+        if (k == "uiLanguage") { c.ui_language = v; }
+        if (k == "themeId") { c.theme_id = v; }
+        if (k == "godotInjectionMode") { c.godot_injection_mode = v; }
+        if (k == "godotForceLocale") { c.godot_force_locale = v; }
+        if (k == "unrealInjectionMode") { c.unreal_injection_mode = v; }
+        if (k == "ultimaVersaoExibida") { c.ultima_versao_exibida = v; }
+        if (k == "usarMultiTrad") { c.usar_multi_trad = v == "true"; }
+        if (k == "manterEstruturaOriginal") { c.manter_estrutura_original = v == "true"; }
+        if (k == "preservarNomesRenpy") { c.preservar_nomes_renpy = v == "true"; }
+        if (k == "traduzirNomesPersonagensRenpy") { c.traduzir_nomes_personagens_renpy = v == "true"; }
+        if (k == "threadsAtivas") { c.threads_ativas = ofs_obsidian_to_stone(v); }
+        if (k == "efeitosSonoros") { c.efeitos_sonoros = v == "true"; }
+        if (k == "usarTraducaoPivo") { c.usar_traducao_pivo = v == "true"; }
+        if (k == "usaTagsPersonalizadas") { c.usa_tags_personalizadas = v == "true"; }
+        if (k == "usaTagsJogo") { c.usa_tags_jogo = v == "true"; }
+        if (k == "usarBepinex6") { c.usar_bepinex_6 = v == "true"; }
+        if (k == "substituirTodasFontesUnity") { c.substituir_todas_fontes_unity = v == "true"; }
+    }
+
+    vein _carregar_antigo(c: AppConfig) -> void {
+        forge caminho = arquivo_antigo();
+        if (!fs.exists(caminho)) { return; }
+        forge texto = fs.read(caminho);
+        forge n = ofs_str_len(texto);
+        forge ini = 0;
+        forge i = 0;
+        while (i <= n) {
+            if (i == n || ofs_str_char_at_known(texto, i) == 10) {
+                forge linha = paths._aparar(ofs_str_substr(texto, ini, i - ini));
+                forge eq = 0;
+                forge m = ofs_str_len(linha);
+                while (eq < m && ofs_str_char_at_known(linha, eq) != 61) { eq++; }
+                if (eq < m && ofs_str_len(linha) > 0 && ofs_str_char_at_known(linha, 0) != 35) {
+                    _props_linha(c, paths._aparar(ofs_str_substr(linha, 0, eq)), paths._aparar(ofs_str_substr(linha, eq + 1, m - eq - 1)));
+                }
+                ini = i + 1;
+            }
+            i++;
+        }
+    }
+
+    // Carrega o config (padroes para o que faltar). Nunca falha: arquivo ruim = padroes.
+    vein carregar() -> AppConfig {
+        forge c = padrao();
+        forge caminho = arquivo();
+        if (fs.exists(caminho)) {
+            forge raiz = json.parse(fs.read(caminho));
+            if (raiz >= 0 && json.kind(raiz) == json.K_OBJ) {
+                c.caminho_jogo_renpy = _str(raiz, "caminho_jogo_renpy", c.caminho_jogo_renpy);
+                c.caminho_jogo_unity = _str(raiz, "caminho_jogo_unity", c.caminho_jogo_unity);
+                c.caminho_jogo_godot = _str(raiz, "caminho_jogo_godot", c.caminho_jogo_godot);
+                c.caminho_jogo_unreal = _str(raiz, "caminho_jogo_unreal", c.caminho_jogo_unreal);
+                c.pasta_traducao = _str(raiz, "pasta_traducao", c.pasta_traducao);
+                c.idioma_origem = _str(raiz, "idioma_origem", c.idioma_origem);
+                c.idioma_alvo = _str(raiz, "idioma_alvo", c.idioma_alvo);
+                c.motor_api = _str(raiz, "motor_api", c.motor_api);
+                c.modo_jogo = _str(raiz, "modo_jogo", c.modo_jogo);
+                c.usar_multi_trad = _bool(raiz, "usar_multi_trad", c.usar_multi_trad);
+                c.manter_estrutura_original = _bool(raiz, "manter_estrutura_original", c.manter_estrutura_original);
+                c.preservar_nomes_renpy = _bool(raiz, "preservar_nomes_renpy", c.preservar_nomes_renpy);
+                c.traduzir_nomes_personagens_renpy = _bool(raiz, "traduzir_nomes_personagens_renpy", c.traduzir_nomes_personagens_renpy);
+                c.threads_ativas = _num(raiz, "threads_ativas", c.threads_ativas);
+                if (c.threads_ativas < 1) { c.threads_ativas = 1; }
+                if (c.threads_ativas > 4) { c.threads_ativas = 4; }
+                c.usa_tags_personalizadas = _bool(raiz, "usa_tags_personalizadas", c.usa_tags_personalizadas);
+                c.usa_tags_jogo = _bool(raiz, "usa_tags_jogo", c.usa_tags_jogo);
+                c.usar_traducao_pivo = _bool(raiz, "usar_traducao_pivo", c.usar_traducao_pivo);
+                c.efeitos_sonoros = _bool(raiz, "efeitos_sonoros", c.efeitos_sonoros);
+                c.ui_language = _str(raiz, "ui_language", c.ui_language);
+                c.ultima_versao_exibida = _str(raiz, "ultima_versao_exibida", c.ultima_versao_exibida);
+                c.godot_injection_mode = _str(raiz, "godot_injection_mode", c.godot_injection_mode);
+                c.godot_force_locale = _str(raiz, "godot_force_locale", c.godot_force_locale);
+                c.theme_id = _str(raiz, "theme_id", c.theme_id);
+                c.usar_bepinex_6 = _bool(raiz, "usar_bepinex_6", c.usar_bepinex_6);
+                c.substituir_todas_fontes_unity = _bool(raiz, "substituir_todas_fontes_unity", c.substituir_todas_fontes_unity);
+                c.unreal_injection_mode = _str(raiz, "unreal_injection_mode", c.unreal_injection_mode);
+            }
+        } else if (env.get("TBX_CONFIG_DIR") == "") {
+            // migracao do config antigo (Rust); com TBX_CONFIG_DIR (testes) nao le o da casa do usuario
+            _carregar_antigo(c);
+        }
+        return c;
+    }
+
+    // Grava o config em JSON (cria a pasta). true se gravou.
+    vein salvar(c: AppConfig) -> bool {
+        forge o = json.obj();
+        json.put(o, "caminho_jogo_renpy", json.str(c.caminho_jogo_renpy));
+        json.put(o, "caminho_jogo_unity", json.str(c.caminho_jogo_unity));
+        json.put(o, "caminho_jogo_godot", json.str(c.caminho_jogo_godot));
+        json.put(o, "caminho_jogo_unreal", json.str(c.caminho_jogo_unreal));
+        json.put(o, "pasta_traducao", json.str(c.pasta_traducao));
+        json.put(o, "idioma_origem", json.str(c.idioma_origem));
+        json.put(o, "idioma_alvo", json.str(c.idioma_alvo));
+        json.put(o, "motor_api", json.str(c.motor_api));
+        json.put(o, "modo_jogo", json.str(c.modo_jogo));
+        json.put(o, "usar_multi_trad", json.boolean(c.usar_multi_trad));
+        json.put(o, "manter_estrutura_original", json.boolean(c.manter_estrutura_original));
+        json.put(o, "preservar_nomes_renpy", json.boolean(c.preservar_nomes_renpy));
+        json.put(o, "traduzir_nomes_personagens_renpy", json.boolean(c.traduzir_nomes_personagens_renpy));
+        json.put(o, "threads_ativas", json.int(c.threads_ativas));
+        json.put(o, "usa_tags_personalizadas", json.boolean(c.usa_tags_personalizadas));
+        json.put(o, "usa_tags_jogo", json.boolean(c.usa_tags_jogo));
+        json.put(o, "usar_traducao_pivo", json.boolean(c.usar_traducao_pivo));
+        json.put(o, "efeitos_sonoros", json.boolean(c.efeitos_sonoros));
+        json.put(o, "ui_language", json.str(c.ui_language));
+        json.put(o, "ultima_versao_exibida", json.str(c.ultima_versao_exibida));
+        json.put(o, "godot_injection_mode", json.str(c.godot_injection_mode));
+        json.put(o, "godot_force_locale", json.str(c.godot_force_locale));
+        json.put(o, "theme_id", json.str(c.theme_id));
+        json.put(o, "usar_bepinex_6", json.boolean(c.usar_bepinex_6));
+        json.put(o, "substituir_todas_fontes_unity", json.boolean(c.substituir_todas_fontes_unity));
+        json.put(o, "unreal_injection_mode", json.str(c.unreal_injection_mode));
+        forge texto = json.stringify_indent(o, "  ");
+        if (!paths.criar_pasta(pasta())) { return false; }
+        return fs.write(arquivo(), texto + "\n");
+    }
+}

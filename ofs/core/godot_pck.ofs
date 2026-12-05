@@ -1,0 +1,416 @@
+// TBX Translator (OFS) - leitor e gravador de patch de arquivos .pck do Godot.
+// Porte de src/godot_pck.rs.
+//
+// Desvios do porte (ver CONTRATO.md, secao MOTORES):
+//   - read_pck_header recebe o CAMINHO do arquivo (o Rust recebe um Read+Seek).
+//   - create_patch_pck recebe os arquivos como CAMINHOS DE ORIGEM (nomes do
+//     pacote e caminhos de origem em listas paralelas), porque o conteudo pode
+//     ter bytes nulos e obsidian nao os guarda. Copia binaria, sem perda.
+//   - md5 e guardado como texto hexadecimal (32 caracteres).
+//   - A leitura usa xenolith (xen_open/xen_read/xen_seek): a leitura de inteiros
+//     e feita byte a byte dentro de fracture (*u8), como no http.ofs.
+
+attach {xenolith}
+attach {strbuf}
+
+// entrada do diretorio do pck
+monolith PckFileEntry {
+    path: obsidian
+    offset: stone
+    size: stone
+    md5: obsidian
+    flags: stone
+}
+
+// cabecalho e diretorio lidos
+monolith PckArchive {
+    format_version: stone
+    pack_flags: stone
+    file_base: stone
+    files: Array<PckFileEntry>
+}
+
+namespace godot_pck {
+
+    // ---------- memoria crua (buffers de bytes) ----------
+
+    vein _alocar(n: stone) -> stone {
+        fracture {
+            forge p: *stone = ofs_alloc(n + 1)
+            return p as stone
+        }
+        return 0
+    }
+
+    vein _liberar(a: stone) -> void {
+        fracture {
+            ofs_free(a as *stone)
+        }
+    }
+
+    // byte `i` do buffer `a`
+    vein _byte(a: stone, i: stone) -> stone {
+        fracture {
+            forge p: *u8 = (a + i) as *u8
+            return (*p) as stone
+        }
+        return 0
+    }
+
+    // grava o byte `v` na posicao `i` do buffer `a`
+    vein _poe_byte(a: stone, i: stone, v: stone) -> void {
+        fracture {
+            forge p: *u8 = (a + i) as *u8
+            *p = v as u8
+        }
+    }
+
+    // le ate `n` bytes do descritor para o endereco `addr`; devolve quantos leu
+    vein _xread(fd: stone, addr: stone, n: stone) -> stone {
+        fracture {
+            return xen_read(fd, addr as *stone, n)
+        }
+        return -1
+    }
+
+    vein _xwrite(fd: stone, addr: stone, n: stone) -> stone {
+        fracture {
+            return xen_write(fd, addr as *stone, n)
+        }
+        return -1
+    }
+
+    // le exatamente `n` bytes; devolve o buffer ou 0 se faltarem bytes
+    vein _ler(fd: stone, n: stone) -> stone {
+        forge buf = _alocar(n)
+        forge pego = 0
+        while (pego < n) {
+            forge r = _xread(fd, buf + pego, n - pego)
+            if (r <= 0) {
+                _liberar(buf)
+                return 0
+            }
+            pego = pego + r
+        }
+        return buf
+    }
+
+    // inteiro little-endian de 32 bits no buffer
+    vein _u32(a: stone, off: stone) -> stone {
+        return _byte(a, off) + _byte(a, off + 1) * 256 + _byte(a, off + 2) * 65536 + _byte(a, off + 3) * 16777216
+    }
+
+    // inteiro little-endian de 64 bits (cabe em stone para os tamanhos de pck)
+    vein _u64(a: stone, off: stone) -> stone {
+        return _u32(a, off) + _u32(a, off + 4) * 4294967296
+    }
+
+    vein _le_u32(fd: stone, msg: obsidian) -> stone {
+        forge b = _ler(fd, 4)
+        if (b == 0) { throw msg }
+        forge v = _u32(b, 0)
+        _liberar(b)
+        return v
+    }
+
+    vein _le_u64(fd: stone, msg: obsidian) -> stone {
+        forge b = _ler(fd, 8)
+        if (b == 0) { throw msg }
+        forge v = _u64(b, 0)
+        _liberar(b)
+        return v
+    }
+
+    vein _eh_gdpc(b: stone) -> bool {
+        return _byte(b, 0) == 71 && _byte(b, 1) == 68 && _byte(b, 2) == 80 && _byte(b, 3) == 67
+    }
+
+    // ---------- leitura do cabecalho ----------
+
+    vein read_pck_header(caminho: obsidian) -> PckArchive {
+        forge fd = xen_open(caminho, 0)
+        if (fd < 0) { throw "Não foi possível abrir o PCK: " + caminho }
+        forge r: PckArchive
+        tremor {
+            r = _ler_cabecalho(fd)
+        } catch (e: obsidian) {
+            xen_close(fd)
+            throw e
+        }
+        xen_close(fd)
+        return r
+    }
+
+    vein _ler_cabecalho(fd: stone) -> PckArchive {
+        forge magic = _ler(fd, 4)
+        if (magic == 0) { throw "Falha ao ler magic inicial: fim do arquivo" }
+        forge header_offset = 0
+        if (!_eh_gdpc(magic)) {
+            // GDPC embutido no fim do executavel
+            _liberar(magic)
+            xen_seek(fd, -4, 2)
+            magic = _ler(fd, 4)
+            if (magic == 0 || !_eh_gdpc(magic)) {
+                throw "Arquivo não é um PCK válido do Godot (magic GDPC não encontrado)"
+            }
+            _liberar(magic)
+            xen_seek(fd, -12, 2)
+            forge tam = _le_u64(fd, "Falha ao ler bytes do offset")
+            forge inicio = xen_seek(fd, -12 - tam, 2)
+            magic = _ler(fd, 4)
+            if (magic == 0 || !_eh_gdpc(magic)) { throw "PCK embutido inválido" }
+            header_offset = inicio
+        }
+        _liberar(magic)
+
+        forge format_version = _le_u32(fd, "Erro ao ler format_version do PCK")
+        forge eng = _ler(fd, 12)
+        if (eng == 0) { throw "Erro ao ler engine_major do PCK" }
+        _liberar(eng)
+
+        forge pack_flags = 0
+        forge file_base = 0
+        if (format_version >= 2) {
+            pack_flags = _le_u32(fd, "Erro ao ler pack_flags do PCK")
+            file_base = _le_u64(fd, "Erro ao ler file_base do PCK")
+        }
+
+        // rel_filebase (flag 2) em V2+
+        forge rel_filebase = (pack_flags & 2) != 0
+        if (format_version == 4 || format_version == 3 || (format_version == 2 && rel_filebase)) {
+            file_base = file_base + header_offset
+        }
+
+        if (format_version == 4 || format_version == 3) {
+            forge dir_offset = _le_u64(fd, "Erro ao ler dir_offset do PCK") + header_offset
+            forge enc_directory = (pack_flags & 1) != 0
+            forge sparse_bundle = (pack_flags & 4) != 0
+            if (sparse_bundle && enc_directory && format_version == 4) {
+                forge salt = _ler(fd, 32)
+                if (salt == 0) { throw "Erro ao ler salt do PCK" }
+                _liberar(salt)
+            }
+            xen_seek(fd, dir_offset, 0)
+        } else if (format_version == 2) {
+            xen_seek(fd, 64, 1)
+        } else {
+            xen_seek(fd, 64, 1)
+        }
+
+        forge file_count = _le_u32(fd, "Erro ao ler file_count do PCK")
+        if (file_count > 500000) {
+            throw "Quantidade de arquivos inválida ou corrompida no PCK (" + ofs_stone_to_obsidian(file_count) + ")"
+        }
+
+        forge arq: PckArchive
+        arq.format_version = format_version
+        arq.pack_flags = pack_flags
+        arq.file_base = file_base
+        arq.files = []
+
+        forge i = 0
+        while (i < file_count) {
+            forge str_len = _le_u32(fd, "Erro ao ler tamanho do caminho do arquivo #" + ofs_stone_to_obsidian(i))
+            if (str_len > 4096) {
+                throw "Tamanho de caminho anormal (" + ofs_stone_to_obsidian(str_len) + " bytes) no arquivo #" + ofs_stone_to_obsidian(i) + " do PCK"
+            }
+            forge sb = _ler(fd, str_len)
+            if (str_len > 0 && sb == 0) { throw "Erro ao ler caminho do arquivo #" + ofs_stone_to_obsidian(i) }
+            // corta NULs finais e monta o texto (NUL interno termina o texto)
+            forge fim = str_len
+            while (fim > 0 && _byte(sb, fim - 1) == 0) { fim-- }
+            forge b = strbuf.create(fim + 4)
+            forge q = 0
+            while (q < fim) {
+                forge c = _byte(sb, q)
+                if (c == 0) { break }
+                strbuf.append_char(b, c)
+                q++
+            }
+            forge caminho_pck = strbuf.to_obsidian(b)
+            strbuf.release(b)
+            if (str_len > 0) { _liberar(sb) }
+
+            forge offset = _le_u64(fd, "Erro ao ler offset do arquivo #" + ofs_stone_to_obsidian(i))
+            if (format_version < 3) { offset = offset + header_offset }
+            offset = offset + file_base
+
+            forge size = _le_u64(fd, "Erro ao ler tamanho do arquivo #" + ofs_stone_to_obsidian(i))
+
+            forge md5b = _ler(fd, 16)
+            if (md5b == 0) { throw "Erro ao ler md5 do arquivo #" + ofs_stone_to_obsidian(i) }
+            forge md5 = _hex(md5b, 16)
+            _liberar(md5b)
+
+            forge flags = 0
+            if (format_version >= 2) {
+                flags = _le_u32(fd, "Erro ao ler flags do arquivo #" + ofs_stone_to_obsidian(i))
+            }
+
+            forge e: PckFileEntry
+            e.path = caminho_pck
+            e.offset = offset
+            e.size = size
+            e.md5 = md5
+            e.flags = flags
+            ofs_array_push(arq.files, e)
+            i++
+        }
+        return arq
+    }
+
+    // bytes -> hexadecimal minusculo
+    vein _hex(a: stone, n: stone) -> obsidian {
+        forge digitos = "0123456789abcdef"
+        forge b = strbuf.create(2 * n + 2)
+        forge i = 0
+        while (i < n) {
+            forge c = _byte(a, i)
+            strbuf.append_char(b, _ofs_char(digitos, c / 16))
+            strbuf.append_char(b, _ofs_char(digitos, c % 16))
+            i++
+        }
+        forge out = strbuf.to_obsidian(b)
+        strbuf.release(b)
+        return out
+    }
+
+    vein _ofs_char(s: obsidian, i: stone) -> stone {
+        return ofs_str_char_at(s, i)
+    }
+
+    // ---------- gravacao do patch ----------
+
+    // bytes de tamanho `n` com `v` em little-endian, gravados no fd
+    vein _escreve_int(fd: stone, v: stone, n: stone) -> void {
+        forge b = _alocar(n)
+        forge i = 0
+        forge resto = v
+        while (i < n) {
+            _poe_byte(b, i, resto % 256)
+            resto = resto / 256
+            i++
+        }
+        _xwrite(fd, b, n)
+        _liberar(b)
+    }
+
+    // caminho com NUL e preenchimento para multiplo de 4 (como create_patch_pck)
+    vein _pad_len(path_len: stone) -> stone {
+        // path + NUL, depois preenchimento ate multiplo de 4 (0 se ja for multiplo)
+        forge comprimento = path_len + 1
+        forge pad = 4 - (comprimento % 4)
+        if (pad == 4) { pad = 0 }
+        return comprimento + pad
+    }
+
+    // Grava um .pck de patch (format 2) com os arquivos de `nomes` lidos de `origens`.
+    // Mesmo layout do Rust: cabecalho, diretorio e depois os dados.
+    vein create_patch_pck(target_pck_path: obsidian, nomes: Array<obsidian>, origens: Array<obsidian>) -> void {
+        forge fd = xen_open(target_pck_path, 1)
+        if (fd < 0) { throw "Erro criando PCK de patch: " + target_pck_path }
+        tremor {
+            _grava_patch(fd, nomes, origens)
+        } catch (e: obsidian) {
+            xen_close(fd)
+            throw e
+        }
+        xen_close(fd)
+    }
+
+    vein _grava_patch(fd: stone, nomes: Array<obsidian>, origens: Array<obsidian>) -> void {
+        forge n = ofs_array_len(nomes)
+        _xwrite(fd, _texto_addr("GDPC"), 4)
+        _escreve_int(fd, 2, 4)
+        _escreve_int(fd, 4, 4)
+        _escreve_int(fd, 1, 4)
+        _escreve_int(fd, 0, 4)
+        _escreve_int(fd, 0, 4)
+
+        // cabecalho: magic(4)+format(4)+major(4)+minor(4)+patch(4)+flags(4)+file_base(8)+reserved(64)+file_count(4)
+        forge cabecalho = 4 + 4 + 4 + 4 + 4 + 4 + 8 + 64 + 4
+        forge k = 0
+        while (k < n) {
+            cabecalho = cabecalho + 4 + _pad_len(ofs_str_len(ofs_array_get(nomes, k))) + 8 + 8 + 16 + 4
+            k++
+        }
+        forge file_base = cabecalho
+        _escreve_int(fd, file_base, 8)
+        _escreve_zeros(fd, 64)
+        _escreve_int(fd, n, 4)
+
+        // diretorio
+        // offsets relativos ao file_base (o leitor soma file_base; ver relatorio)
+        forge offset_atual = 0
+        k = 0
+        while (k < n) {
+            forge nome = ofs_array_get(nomes, k)
+            forge tam_bytes = _pad_len(ofs_str_len(nome))
+            _escreve_int(fd, tam_bytes, 4)
+            _escreve_texto_pad(fd, nome, tam_bytes)
+            forge tam = _tamanho_arquivo(ofs_array_get(origens, k))
+            _escreve_int(fd, offset_atual, 8)
+            _escreve_int(fd, tam, 8)
+            _escreve_zeros(fd, 16)
+            _escreve_int(fd, 0, 4)
+            offset_atual = offset_atual + tam
+            k++
+        }
+
+        // dados, na posicao file_base
+        xen_seek(fd, file_base, 0)
+        k = 0
+        while (k < n) {
+            _copia_arquivo(fd, ofs_array_get(origens, k))
+            k++
+        }
+    }
+
+    vein _texto_addr(s: obsidian) -> stone {
+        forge n = ofs_str_len(s)
+        forge b = _alocar(n + 1)
+        forge i = 0
+        while (i < n) {
+            _poe_byte(b, i, ofs_str_char_at(s, i))
+            i++
+        }
+        return b
+    }
+
+    vein _escreve_texto_pad(fd: stone, nome: obsidian, total: stone) -> void {
+        forge b = _alocar(total)
+        forge i = 0
+        while (i < total) {
+            forge c = 0
+            if (i < ofs_str_len(nome)) { c = ofs_str_char_at(nome, i) }
+            _poe_byte(b, i, c)
+            i++
+        }
+        _xwrite(fd, b, total)
+        _liberar(b)
+    }
+
+    vein _escreve_zeros(fd: stone, n: stone) -> void {
+        forge b = _alocar(n)
+        _xwrite(fd, b, n)
+        _liberar(b)
+    }
+
+    vein _tamanho_arquivo(origem: obsidian) -> stone {
+        return xen_size(origem)
+    }
+
+    // copia o arquivo `origem` para o fd, em blocos de 64 KB
+    vein _copia_arquivo(fd: stone, origem: obsidian) -> void {
+        forge src = xen_open(origem, 0)
+        if (src < 0) { throw "Erro lendo arquivo para o patch: " + origem }
+        forge buf = _alocar(65536)
+        forge lidos = _xread(src, buf, 65536)
+        while (lidos > 0) {
+            _xwrite(fd, buf, lidos)
+            lidos = _xread(src, buf, 65536)
+        }
+        _liberar(buf)
+        xen_close(src)
+    }
+}

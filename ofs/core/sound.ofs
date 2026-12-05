@@ -1,0 +1,74 @@
+// TBX Translator (OFS) - sons da interface (cliques, sucesso, erro, cancelamento, aviso).
+// Porte de src/sound.rs. Os WAV ficam em TBX_Translator/assets/sounds (ou TBX_SONS).
+//
+//   sound.tocar(sound.SUCESSO, cfg.efeitos_sonoros)   // so toca se o efeito estiver ligado
+//   if (sound.quadro()) { ... }                       // no ON_FRAME: mistura enquanto houver som
+//
+// Se nao houver saida de som (ou o WAV falhar), tudo vira no-op em silencio.
+// A mistura roda em audio.pump(), uma vez por quadro: quem liga o som deve manter o ON_FRAME
+// ativo (oal.set_animating) enquanto sound.quadro() devolver true.
+
+attach {audio_desktop}
+attach {wav}
+attach {fs}
+attach {process}
+
+namespace sound {
+    forge CLIQUE: stone = 0;
+    forge SUCESSO: stone = 1;
+    forge CANCELA: stone = 2;
+    forge ERRO: stone = 3;
+    forge NOTIFICA: stone = 4;
+
+    forge _ARQUIVOS: Array<obsidian> = ["click.wav", "success.wav", "cancel.wav", "error.wav", "notification.wav"];
+    forge _sons: Array<stone> = [];
+    forge _pronto: bool = false;
+    forge _tentou: bool = false;
+    forge _canal: stone = 0;
+    forge _quadros: stone = 0;          // quadros de mistura que ainda faltam
+
+    vein _pasta() -> obsidian {
+        forge d = env.get("TBX_SONS");
+        if (ofs_str_len(d) > 0) { return d; }
+        if (fs.exists(paths.asset_path("sounds/click.wav"))) { return paths.asset_path("sounds"); }
+        if (fs.exists("../assets/sounds/click.wav")) { return "../assets/sounds"; }
+        return "assets/sounds";
+    }
+
+    // abre a saida e carrega os WAV uma vez. false = sem som.
+    vein preparar() -> bool {
+        if (_tentou) { return _pronto; }
+        _tentou = true;
+        if (!audio.open()) { return false; }
+        forge i = 0;
+        while (i < ofs_array_len(_ARQUIVOS)) {
+            forge s = wav.load(_pasta() + "/" + ofs_array_get(_ARQUIVOS, i));
+            ofs_array_push(_sons, s);
+            i++;
+        }
+        _pronto = true;
+        return true;
+    }
+
+    vein tocar(efeito: stone, ligado: bool) -> void {
+        if (!ligado) { return; }
+        if (efeito < 0 || efeito >= ofs_array_len(_sons)) { return; }
+        if (!preparar()) { return; }
+        forge s = ofs_array_get(_sons, efeito);
+        if (s < 0) { return; }
+        audio.play(_canal, s, false);
+        _canal = (_canal + 1) % 4;
+        // cerca de 0,6 s de mistura (60 quadros por segundo; o ON_FRAME pode ser mais rapido)
+        _quadros = 40;
+    }
+
+    // Chamado no ON_FRAME. true enquanto ainda ha som a misturar.
+    vein quadro() -> bool {
+        if (_quadros <= 0) { return false; }
+        audio.pump();
+        _quadros--;
+        return _quadros > 0;
+    }
+
+    vein ativo() -> bool { return _quadros > 0; }
+}

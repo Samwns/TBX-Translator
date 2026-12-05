@@ -1,0 +1,639 @@
+// TBX Translator (OFS) - extrator de textos de jogos Unity (extrator C# + UnityPy).
+// Porte de src/unity_extractor.rs.
+//
+// Desvios (ver CONTRATO.md, secao MOTORES):
+//   - tx/cancelled: tarefas.* com `motor`; erros sao throw.
+//   - config: AppConfig vira usar_pivo e tags_ignoradas (o APP calcula as tags com
+//     get_active_tags(<pasta de saida>/tbx_tags.txt, 1) antes de chamar).
+//   - process.run e bloqueante: o extrator C# roda ate o fim e so depois as linhas
+//     de saida viram log. O cancelamento e checado antes e depois de cada etapa
+//     (nao no meio do extrator C#).
+//   - Regex (\{\d+\}, </?[a-zA-Z][^>]*>, yarn) escritas a mao.
+//   - PYTHONPATH do UnityPy vai como prefixo `env` no comando (so para o filho).
+
+attach {process}
+attach {fs}
+attach {zip}
+attach {utf8}
+attach {textmap}
+attach {sort}
+attach {F:tarefas.ofs}
+attach {F:paths.ofs}
+attach {F:api.ofs}
+attach {F:dictionary.ofs}
+
+monolith UnityProtegido {
+    protegido: obsidian
+    trocas_de: Array<obsidian>
+    trocas_para: Array<obsidian>
+}
+
+namespace unity_extractor {
+
+    vein _aparar(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge a = 0
+        while (a < n && (ofs_str_char_at(s, a) == 10 || ofs_str_char_at(s, a) == 13 || ofs_str_char_at(s, a) == 32 || ofs_str_char_at(s, a) == 9)) { a++ }
+        forge b = n
+        while (b > a && (ofs_str_char_at(s, b - 1) == 10 || ofs_str_char_at(s, b - 1) == 13 || ofs_str_char_at(s, b - 1) == 32 || ofs_str_char_at(s, b - 1) == 9)) { b-- }
+        return ofs_str_substr(s, a, b - a)
+    }
+
+    vein _espaco(c: stone) -> bool {
+        return c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13
+    }
+
+    vein _digito(c: stone) -> bool {
+        return c >= 48 && c <= 57
+    }
+
+    vein _find(s: obsidian, sub: obsidian, desde: stone) -> stone {
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(sub)
+        forge i = desde
+        while (i + m <= n) {
+            forge j = 0
+            while (j < m && ofs_str_char_at(s, i + j) == ofs_str_char_at(sub, j)) { j++ }
+            if (j == m) { return i }
+            i++
+        }
+        return -1
+    }
+
+    vein _replace_todos(s: obsidian, de: obsidian, para: obsidian) -> obsidian {
+        if (ofs_str_len(de) == 0) { return s }
+        forge out = ""
+        forge n = ofs_str_len(s)
+        forge m = ofs_str_len(de)
+        forge pos = 0
+        forge k = _find(s, de, 0)
+        while (k >= 0) {
+            out = out + ofs_str_substr(s, pos, k - pos) + para
+            pos = k + m
+            k = _find(s, de, pos)
+        }
+        return out + ofs_str_substr(s, pos, n - pos)
+    }
+
+    vein _comeca(s: obsidian, pref: obsidian) -> bool {
+        if (ofs_str_len(s) < ofs_str_len(pref)) { return false }
+        return ofs_str_eq(ofs_str_substr(s, 0, ofs_str_len(pref)), pref)
+    }
+
+    // ---------- pastas e deteccao ----------
+
+    // pasta <nome>_Data ao lado do executavel, ou "" (detect_game_data_dir)
+    vein detect_game_data_dir(executable: obsidian) -> obsidian {
+        forge pai = paths.pai(executable)
+        forge nome = _nome_sem_ext(executable)
+        forge dados = pai + "/" + nome + "_Data"
+        if (paths.pasta_existe(dados)) { return dados }
+        return ""
+    }
+
+    vein _nome_sem_ext(p: obsidian) -> obsidian {
+        forge n = ofs_str_len(p)
+        forge ini = 0
+        forge i = n - 1
+        while (i >= 0) {
+            if (ofs_str_char_at(p, i) == 47) { ini = i + 1; break }
+            i--
+        }
+        forge nome = ofs_str_substr(p, ini, n - ini)
+        forge k = ofs_str_len(nome) - 1
+        while (k > 0) {
+            if (ofs_str_char_at(nome, k) == 46) { return ofs_str_substr(nome, 0, k) }
+            k--
+        }
+        return nome
+    }
+
+    // "Mono", "IL2CPP", "Unknown Unity" ou "" (sem pasta _Data)
+    vein detect_unity_backend(executable: obsidian) -> obsidian {
+        forge dados = detect_game_data_dir(executable)
+        if (ofs_str_len(dados) == 0) { return "" }
+        if (paths.eh_arquivo(dados + "/Managed/Assembly-CSharp.dll")) { return "Mono" }
+        forge pai = paths.pai(executable)
+        if (paths.existe(dados + "/il2cpp_data") || paths.eh_arquivo(pai + "/GameAssembly.dll")) { return "IL2CPP" }
+        return "Unknown Unity"
+    }
+
+    // TBX_Workspace_<nome seguro> ao lado do executavel (output_folder)
+    vein output_folder(executable: obsidian, translation_folder: obsidian, target_lang_name: obsidian) -> obsidian {
+        forge nome = _aparar(translation_folder)
+        if (ofs_str_len(nome) == 0) { nome = target_lang_name }
+        forge seguro = _replace_todos(_replace_todos(nome, "/", "_"), "\\", "_")
+        return paths.pai(executable) + "/TBX_Workspace_" + seguro
+    }
+
+    // comando do extrator C#: binario empacotado, ou `dotnet run --project` (throw se nao houver)
+    vein get_unity_extractor_command() -> obsidian {
+        forge pasta = paths.app_root() + "/unity_static_extractor"
+        forge empacotado = pasta + "/unity_static_extractor"
+        if (paths.eh_arquivo(empacotado)) { return paths.aspas(empacotado) }
+        forge csproj = pasta + "/unity_static_extractor.csproj"
+        if (paths.eh_arquivo(csproj)) { return "dotnet run --project " + paths.aspas(csproj) + " --" }
+        throw "Extrator Unity não encontrado em: " + pasta + ". (Nem o binário executável nem o projeto C# foram encontrados)"
+    }
+
+    // ---------- JSON (sob a trava do json do api) ----------
+
+    // array de strings de um JSON (throw se invalido)
+    vein _json_array_strings(texto: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge lk = api._trava_json()
+        lk.lock()
+        forge raiz = json.parse(texto)
+        if (raiz >= 0 && json.is_arr(raiz)) {
+            forge k = 0
+            while (k < json.len(raiz)) {
+                forge v = json.at(raiz, k)
+                if (v >= 0 && json.is_str(v)) { ofs_array_push(out, json.as_str(v)) }
+                k++
+            }
+        }
+        json.reset()
+        lk.unlock()
+        return out
+    }
+
+    // numero de chaves de um objeto JSON (-1 se nao for objeto)
+    vein _json_objeto_tamanho(texto: obsidian) -> stone {
+        forge lk = api._trava_json()
+        lk.lock()
+        forge raiz = json.parse(texto)
+        forge n = -1
+        if (raiz >= 0 && json.is_obj(raiz)) { n = ofs_array_len(json.keys(raiz)) }
+        json.reset()
+        lk.unlock()
+        return n
+    }
+
+    // ["a", "b"] no formato do serde pretty
+    vein _json_texto(s: obsidian) -> obsidian {
+        forge out = "\""
+        forge n = ofs_str_len(s)
+        forge i = 0
+        while (i < n) {
+            forge c = ofs_str_char_at(s, i)
+            if (c == 34) { out = out + "\\\"" }
+            else if (c == 92) { out = out + "\\\\" }
+            else if (c == 10) { out = out + "\\n" }
+            else if (c == 13) { out = out + "\\r" }
+            else if (c == 9) { out = out + "\\t" }
+            else if (c < 32) { out = out + "\\u00" + _hex2(c) }
+            else { out = out + ofs_str_substr(s, i, 1) }
+            i++
+        }
+        return out + "\""
+    }
+
+    vein _hex2(c: stone) -> obsidian {
+        forge d = "0123456789abcdef"
+        return ofs_str_substr(d, c / 16, 1) + ofs_str_substr(d, c % 16, 1)
+    }
+
+    vein _json_lista(itens: Array<obsidian>) -> obsidian {
+        if (ofs_array_len(itens) == 0) { return "[]" }
+        forge out = "[\n"
+        forge k = 0
+        while (k < ofs_array_len(itens)) {
+            if (k > 0) { out = out + ",\n" }
+            out = out + "  " + _json_texto(ofs_array_get(itens, k))
+            k++
+        }
+        return out + "\n]"
+    }
+
+    vein _json_mapa(chaves: Array<obsidian>, valores: Array<obsidian>) -> obsidian {
+        if (ofs_array_len(chaves) == 0) { return "{}" }
+        forge out = "{\n"
+        forge k = 0
+        while (k < ofs_array_len(chaves)) {
+            if (k > 0) { out = out + ",\n" }
+            out = out + "  " + _json_texto(ofs_array_get(chaves, k)) + ": " + _json_texto(ofs_array_get(valores, k))
+            k++
+        }
+        return out + "\n}"
+    }
+
+    // ---------- UnityPy (opcional) ----------
+
+    // PYTHONPATH do third_party (se existir) como prefixo do comando
+    vein _env_python(extractor_dir: obsidian) -> obsidian {
+        forge tp = paths.pai(extractor_dir) + "/third_party"
+        if (!paths.pasta_existe(tp)) { return "" }
+        forge valor = tp + ":" + tp + "/UnityPy"
+        if (ofs_str_len(env.get("PYTHONPATH")) > 0) { valor = valor + ":" + env.get("PYTHONPATH") }
+        return "env PYTHONPATH=" + paths.aspas(valor) + " "
+    }
+
+    // roda o UnityPy e le o JSON de saida; false = nao disponivel (com log, como no Rust)
+    vein _extract_with_unitypy(data_dir: obsidian, extractor_dir: obsidian, output_json: obsidian, motor: stone, saida: Array<obsidian>) -> bool {
+        forge script = extractor_dir + "/unitypy_extract.py"
+        if (!paths.eh_arquivo(script)) { return false }
+        forge cmd = _env_python(extractor_dir) + "python3 " + paths.aspas(script) + " " + paths.aspas(data_dir) + " " + paths.aspas(output_json)
+        forge r = process.run("sh", ["-c", "exec " + cmd])
+        if (r.exit_code == 127) {
+            tarefas.log(motor, "[UnityPy] Python não encontrado; continuando com AssetsTools.NET.")
+            return false
+        }
+        forge linhas = _linhas(r.stdout)
+        forge k = 0
+        while (k < ofs_array_len(linhas)) {
+            tarefas.log(motor, ofs_array_get(linhas, k))
+            k++
+        }
+        if (r.exit_code != 0) {
+            tarefas.log(motor, "[UnityPy] Indisponível (" + _aparar(r.stderr) + "); continuando com AssetsTools.NET.")
+            return false
+        }
+        forge texto = fs.read(output_json)
+        forge lidos = _json_array_strings(texto)
+        k = 0
+        while (k < ofs_array_len(lidos)) {
+            ofs_array_push(saida, ofs_array_get(lidos, k))
+            k++
+        }
+        return true
+    }
+
+    vein _linhas(s: obsidian) -> Array<obsidian> {
+        forge out: Array<obsidian> = []
+        forge n = ofs_str_len(s)
+        forge ini = 0
+        forge i = 0
+        while (i < n) {
+            if (ofs_str_char_at(s, i) == 10) {
+                ofs_array_push(out, ofs_str_substr(s, ini, i - ini))
+                ini = i + 1
+            }
+            i++
+        }
+        if (n > ini) { ofs_array_push(out, ofs_str_substr(s, ini, n - ini)) }
+        return out
+    }
+
+    // ---------- protecao de variaveis {0} e tags <..> ----------
+
+    // fim de "{digitos}" comecando em i, ou -1
+    vein _fim_var(s: obsidian, i: stone) -> stone {
+        forge n = ofs_str_len(s)
+        if (ofs_str_char_at(s, i) != 123) { return -1 }
+        forge j = i + 1
+        if (j >= n || !_digito(ofs_str_char_at(s, j))) { return -1 }
+        while (j < n && _digito(ofs_str_char_at(s, j))) { j++ }
+        if (j < n && ofs_str_char_at(s, j) == 125) { return j + 1 }
+        return -1
+    }
+
+    // fim de "</?[a-zA-Z][^>]*>" comecando em i, ou -1
+    vein _fim_tag(s: obsidian, i: stone) -> stone {
+        forge n = ofs_str_len(s)
+        if (ofs_str_char_at(s, i) != 60) { return -1 }
+        forge j = i + 1
+        if (j < n && ofs_str_char_at(s, j) == 47) { j++ }
+        if (j >= n) { return -1 }
+        forge c = ofs_str_char_at(s, j)
+        if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) { return -1 }
+        while (j < n && ofs_str_char_at(s, j) != 62) { j++ }
+        if (j < n) { return j + 1 }
+        return -1
+    }
+
+    // troca {N} por TBXVARN e as tags por TBXTAGk (mesma ordem e deduplicacao do Rust)
+    vein _protege(original: obsidian) -> UnityProtegido {
+        forge trocas_de: Array<obsidian> = []
+        forge trocas_para: Array<obsidian> = []
+        forge n = ofs_str_len(original)
+        forge i = 0
+        while (i < n) {
+            forge f = _fim_var(original, i)
+            if (f > 0) {
+                forge var = ofs_str_substr(original, i, f - i)
+                forge digitos = ofs_str_substr(original, i + 1, f - i - 2)
+                if (_indice_de(trocas_de, var) < 0) {
+                    ofs_array_push(trocas_de, var)
+                    ofs_array_push(trocas_para, "TBXVAR" + digitos)
+                }
+                i = f
+                continue
+            }
+            i++
+        }
+        forge tag_idx = 0
+        i = 0
+        while (i < n) {
+            forge g = _fim_tag(original, i)
+            if (g > 0) {
+                forge tag = ofs_str_substr(original, i, g - i)
+                if (_indice_de(trocas_de, tag) < 0) {
+                    ofs_array_push(trocas_de, tag)
+                    ofs_array_push(trocas_para, "TBXTAG" + ofs_stone_to_obsidian(tag_idx))
+                    tag_idx++
+                }
+                i = g
+                continue
+            }
+            i++
+        }
+        forge protegido = original
+        forge k = 0
+        while (k < ofs_array_len(trocas_de)) {
+            protegido = _replace_todos(protegido, ofs_array_get(trocas_de, k), ofs_array_get(trocas_para, k))
+            k++
+        }
+        forge out: UnityProtegido
+        out.protegido = protegido
+        out.trocas_de = trocas_de
+        out.trocas_para = trocas_para
+        return out
+    }
+
+    vein _indice_de(lista: Array<obsidian>, item: obsidian) -> stone {
+        forge k = 0
+        while (k < ofs_array_len(lista)) {
+            if (ofs_str_eq(ofs_array_get(lista, k), item)) { return k }
+            k++
+        }
+        return -1
+    }
+
+    // remove so o {N}: do Yarn (o personagem antes da fala; o LineView mostra a fala sem ele).
+    // O Rust (yarn_tag_re) tambem tirava {N} do meio do texto com os espacos em volta:
+    // "Your score is {0} points." virava "Your score ispoints.", e o plugin (que so normaliza
+    // espacos) nunca casava a chave. O {N} do meio agora fica intacto.
+    vein _limpa_yarn(s: obsidian) -> obsidian {
+        forge n = ofs_str_len(s)
+        forge out = ""
+        forge i = 0
+        while (i < n) {
+            if (ofs_str_char_at(s, i) == 123) {
+                forge f = _fim_var(s, i)
+                if (f > 0 && f < n && ofs_str_char_at(s, f) == 58) {
+                    f = f + 1
+                    while (f < n && _espaco(ofs_str_char_at(s, f))) { f++ }
+                    i = f
+                    continue
+                }
+            }
+            out = out + ofs_str_substr(s, i, 1)
+            i++
+        }
+        return _aparar(out)
+    }
+
+    // ---------- extracao ----------
+
+    vein extract_texts(executable: obsidian, translation_folder: obsidian, source_lang: obsidian, target_lang: obsidian, threads: stone, _api_engine: obsidian, overwrite: bool, usar_pivo: bool, tags_ignoradas: Array<obsidian>, motor: stone) -> void {
+        api.preparar()
+        forge data_dir = detect_game_data_dir(executable)
+        if (ofs_str_len(data_dir) == 0) { throw "Pasta *_Data não encontrada. Não parece ser um jogo Unity." }
+        tarefas.log(motor, "Pasta de dados: " + data_dir)
+
+        forge extractor_dir = paths.app_root() + "/unity_static_extractor"
+        forge out_dir = output_folder(executable, translation_folder, target_lang)
+        paths.criar_pasta(out_dir)
+        forge extracted_json = out_dir + "/extracted_texts.json"
+        forge unitypy_json = out_dir + "/unitypy_texts.json"
+        forge translated_json = out_dir + "/translated_texts.json"
+        if (overwrite) {
+            paths.remover_arquivo(translated_json)
+            tarefas.log(motor, "Tradução anterior apagada para sobrescrita.")
+        }
+
+        tarefas.log(motor, "Chamando extrator C# (modo extract)...")
+        forge ext = get_unity_extractor_command()
+        forge r = process.run("sh", ["-c", "cd " + paths.aspas(extractor_dir) + " && exec " + ext + " extract " + paths.aspas(data_dir) + " " + paths.aspas(extracted_json)])
+        forge linhas = _linhas(r.stdout + "\n" + r.stderr)
+        forge k = 0
+        while (k < ofs_array_len(linhas)) {
+            forge l = ofs_array_get(linhas, k)
+            if (ofs_str_len(l) > 0 && !ofs_str_contains(l, "Restore succeeded") && !ofs_str_contains(l, "Build succeeded") && !ofs_str_contains(l, "Build started") && !ofs_str_contains(l, "MSBuild version") && !ofs_str_contains(l, "warning CS")) {
+                tarefas.log(motor, l)
+            }
+            k++
+        }
+        if (r.exit_code != 0) { throw "Erro no extrator C#: falhou com código " + ofs_stone_to_obsidian(r.exit_code) }
+        if (!paths.eh_arquivo(extracted_json)) { throw "Arquivo JSON de extração não foi gerado!" }
+
+        forge texts = _json_array_strings(fs.read(extracted_json))
+        tarefas.log(motor, "Complementando bundles/Addressables com UnityPy...")
+        forge extra: Array<obsidian> = []
+        if (_extract_with_unitypy(data_dir, extractor_dir, unitypy_json, motor, extra)) {
+            forge antes = ofs_array_len(texts)
+            // conjunto (dedup) de texts + extra, ordenado por bytes (sort_unstable do Rust)
+            forge conj = textmap.new()
+            forge todos: Array<obsidian> = []
+            k = 0
+            while (k < ofs_array_len(texts)) {
+                if (!textmap.has(conj, ofs_array_get(texts, k))) { textmap.set(conj, ofs_array_get(texts, k), 1); ofs_array_push(todos, ofs_array_get(texts, k)) }
+                k++
+            }
+            k = 0
+            while (k < ofs_array_len(extra)) {
+                if (!textmap.has(conj, ofs_array_get(extra, k))) { textmap.set(conj, ofs_array_get(extra, k), 1); ofs_array_push(todos, ofs_array_get(extra, k)) }
+                k++
+            }
+            sort.obsidians(todos)
+            texts = todos
+            fs.write(extracted_json, _json_lista(texts))
+            tarefas.log(motor, "UnityPy adicionou " + ofs_stone_to_obsidian(ofs_array_len(texts) - antes) + " textos únicos.")
+        }
+
+        if (ofs_array_len(texts) == 0) { throw "Nenhum texto encontrado para traduzir." }
+        tarefas.log(motor, ofs_stone_to_obsidian(ofs_array_len(texts)) + " textos extraídos. Iniciando tradução...")
+
+        forge src_code = api.get_lang_code(source_lang)
+        forge tgt_code = api.get_lang_code(target_lang)
+        forge detectado_mudou = false
+        forge tentativas_det = 0
+        forge total = ofs_array_len(texts)
+        forge resolvido: Array<obsidian> = []
+        forge tem: Array<stone> = []
+        forge a_traduzir: Array<stone> = []
+        k = 0
+        while (k < total) {
+            ofs_array_push(resolvido, "")
+            ofs_array_push(tem, 0)
+            forge std = dictionary.lookup(ofs_array_get(texts, k), tgt_code)
+            if (ofs_str_len(std) > 0) {
+                ofs_array_set(resolvido, k, std)
+                ofs_array_set(tem, k, 1)
+            } else {
+                ofs_array_push(a_traduzir, k)
+            }
+            k++
+        }
+        forge acertos = total - ofs_array_len(a_traduzir)
+        if (acertos > 0) { tarefas.log(motor, "[Unity - Dicionário Padrão] " + ofs_stone_to_obsidian(acertos) + " termos de interface pré-traduzidos instantaneamente.") }
+
+        forge foi_cancelado = false
+        forge processados = 0
+        forge inicio = 0
+        forge total_lotes = (ofs_array_len(a_traduzir) + 63) / 64
+        forge lote_n = 0
+        while (inicio < ofs_array_len(a_traduzir)) {
+            if (tarefas.cancelado(motor)) {
+                tarefas.log(motor, "Cancelamento solicitado pelo usuário...")
+                foi_cancelado = true
+                break
+            }
+            forge fim = inicio + 64
+            if (fim > ofs_array_len(a_traduzir)) { fim = ofs_array_len(a_traduzir) }
+            lote_n++
+            tarefas.log(motor, "Traduzindo lote " + ofs_stone_to_obsidian(lote_n) + " de " + ofs_stone_to_obsidian(total_lotes) + " (" + ofs_stone_to_obsidian(fim - inicio) + " blocos)...")
+
+            // protege variaveis e tags antes de traduzir
+            forge protegidos: Array<UnityProtegido> = []
+            forge textos: Array<obsidian> = []
+            k = inicio
+            while (k < fim) {
+                forge original = ofs_array_get(texts, ofs_array_get(a_traduzir, k))
+                forge pr = _protege(original)
+                ofs_array_push(protegidos, pr)
+                ofs_array_push(textos, pr.protegido)
+                k++
+            }
+
+            if (!detectado_mudou && !ofs_str_eq(src_code, "auto") && tentativas_det < 15) {
+                forge amostra = _amostra(textos)
+                if (ofs_str_len(amostra) > 0) {
+                    tentativas_det++
+                    forge detectado = api.detect_language(amostra)
+                    if (ofs_str_len(detectado) > 0) {
+                        tarefas.log(motor, "[DEBUG] Detectando idioma de '" + amostra + "'... Resultado: " + detectado)
+                        if (!ofs_str_eq(detectado, src_code) && !ofs_str_eq(detectado, "auto")) {
+                            src_code = api.get_lang_code(api.get_lang_name(detectado))
+                            tarefas.idioma_diferente(motor, detectado)
+                            detectado_mudou = true
+                        }
+                    }
+                }
+            }
+
+            forge traduzidos: Array<obsidian> = []
+            tremor {
+                traduzidos = api.translate_batch_concurrent(textos, src_code, tgt_code, threads, usar_pivo, tags_ignoradas)
+            } catch (e: obsidian) {
+                traduzidos = []
+            }
+
+            k = inicio
+            forge idx_p = 0
+            while (k < fim) {
+                forge orig_idx = ofs_array_get(a_traduzir, k)
+                forge original2 = ofs_array_get(texts, orig_idx)
+                forge trad = ""
+                if (idx_p < ofs_array_len(traduzidos)) { trad = ofs_array_get(traduzidos, idx_p) }
+                forge final_trad = original2
+                if (ofs_str_len(_aparar(trad)) > 0) {
+                    forge restaurado = _aparar(trad)
+                    forge pr2 = ofs_array_get(protegidos, idx_p)
+                    forge t = 0
+                    while (t < ofs_array_len(pr2.trocas_para)) {
+                        restaurado = _replace_todos(restaurado, ofs_array_get(pr2.trocas_para, t), ofs_array_get(pr2.trocas_de, t))
+                        t++
+                    }
+                    final_trad = restaurado
+                }
+                tarefas.log(motor, "  [OK] " + _sem_nl(original2) + " -> " + _sem_nl(final_trad))
+                ofs_array_set(resolvido, orig_idx, final_trad)
+                ofs_array_set(tem, orig_idx, 1)
+                idx_p++
+                k++
+            }
+            processados = processados + (fim - inicio)
+            tarefas.progresso(motor, processados, total)
+            inicio = fim
+        }
+
+        // translation_map: textos limpos de {N}: (chave = original, valor = traducao)
+        forge chaves: Array<obsidian> = []
+        forge valores: Array<obsidian> = []
+        forge vistos = textmap.new()
+        k = 0
+        while (k < total) {
+            forge trad_k = ofs_array_get(texts, k)
+            if (ofs_array_get(tem, k) == 1) { trad_k = ofs_array_get(resolvido, k) }
+            forge sem_orig = _limpa_yarn(ofs_array_get(texts, k))
+            forge sem_trad = _limpa_yarn(trad_k)
+            if (ofs_str_len(sem_orig) > 0) {
+                if (textmap.has(vistos, sem_orig)) {
+                    ofs_array_set(valores, _indice_de(chaves, sem_orig), sem_trad)
+                } else {
+                    textmap.set(vistos, sem_orig, 1)
+                    ofs_array_push(chaves, sem_orig)
+                    ofs_array_push(valores, sem_trad)
+                }
+            }
+            k++
+        }
+        fs.write(translated_json, _json_mapa(chaves, valores))
+
+        if (foi_cancelado) {
+            tarefas.log(motor, "[Aviso] A tradução Unity foi cancelada. Os textos traduzidos até o momento foram salvos no JSON.")
+            tarefas.cancelou(motor)
+        } else {
+            tarefas.log(motor, "Extração e Tradução concluídas! Arquivo JSON salvo. Clique em 'INJETAR TRADUÇÃO' para aplicar no jogo.")
+            tarefas.fim(motor, "Extração e Tradução Unity concluídas!")
+        }
+    }
+
+    vein _sem_nl(s: obsidian) -> obsidian {
+        return _replace_todos(s, "\n", " ")
+    }
+
+    vein _amostra(textos: Array<obsidian>) -> obsidian {
+        forge melhor = ""
+        forge k = 0
+        while (k < ofs_array_len(textos)) {
+            forge t = ofs_array_get(textos, k)
+            if (ofs_str_len(t) > 15 && ofs_str_len(t) >= ofs_str_len(melhor)) { melhor = t }
+            k++
+        }
+        return melhor
+    }
+
+    // extrai um .zip (unzip -o), como extract_local_zip
+    vein extract_local_zip(zip_path: obsidian, target_dir: obsidian) -> void {
+        if (!paths.eh_arquivo(zip_path)) { throw "Erro ao abrir ZIP " + zip_path }
+        if (!zip.open(zip_path)) { throw "Erro ao ler ZIP: " + zip.last_error }
+        forge n = zip.extract_all(target_dir)
+        forge erro = zip.last_error
+        zip.close()
+        if (n < 0) { throw "Erro ao ler ZIP: " + erro }
+    }
+
+    // ---------- injecao ----------
+
+    vein inject_texts(executable: obsidian, translation_folder: obsidian, target_lang: obsidian, motor: stone) -> void {
+        forge data_dir = detect_game_data_dir(executable)
+        if (ofs_str_len(data_dir) == 0) { throw "Pasta *_Data não encontrada. Não parece ser um jogo Unity." }
+        forge out_dir = output_folder(executable, translation_folder, target_lang)
+        forge translated_json = out_dir + "/translated_texts.json"
+        if (!paths.eh_arquivo(translated_json)) { throw "Nenhum arquivo JSON de tradução encontrado! Faça a extração/tradução primeiro." }
+        tarefas.log(motor, "Iniciando injeção nativa de traduções na pasta: " + data_dir + "...")
+
+        forge tam = _json_objeto_tamanho(fs.read(translated_json))
+        if (tam < 0) { throw "Erro ao ler JSON: não é um objeto" }
+        if (tam == 0) { throw "O JSON de tradução está vazio!" }
+
+        forge extractor_dir = paths.app_root() + "/unity_static_extractor"
+        forge script = extractor_dir + "/unitypy_inject.py"
+        if (!paths.eh_arquivo(script)) { throw "Script de injeção não encontrado: " + script }
+
+        tarefas.log(motor, "Aguarde, isso pode demorar alguns minutos. Os arquivos originais serão armazenados com a extensão '.bak' para segurança...")
+        forge cmd = _env_python(extractor_dir) + "python3 " + paths.aspas(script) + " " + paths.aspas(data_dir) + " " + paths.aspas(translated_json)
+        forge r = process.run("sh", ["-c", "exec " + cmd])
+        forge linhas = _linhas(r.stdout)
+        forge k = 0
+        while (k < ofs_array_len(linhas)) {
+            tarefas.log(motor, ofs_array_get(linhas, k))
+            k++
+        }
+        if (r.exit_code != 0) { throw "Erro durante a injeção do UnityPy:\n" + _aparar(r.stderr) }
+        tarefas.log(motor, "Injeção concluída com sucesso! Os textos nativos do jogo foram alterados.")
+        tarefas.log(motor, "Tudo pronto! Agora é só abrir o jogo.")
+    }
+}

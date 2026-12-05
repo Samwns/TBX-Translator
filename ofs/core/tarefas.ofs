@@ -1,0 +1,141 @@
+// TBX Translator (OFS) - tarefas em segundo plano e mensagens para a interface.
+// Equivale ao UiMsg + mpsc::Sender + Arc<AtomicBool> do Rust.
+//
+//   tarefas.preparar()                         // uma vez, no inicio do app
+//   tarefas.rodar(motor, geode () -> void {    // motor: 0 Ren'Py, 1 Unity, 2 Godot, 3 Unreal, 9 geral
+//       tarefas.log(motor, "extraindo...")
+//       tarefas.progresso(motor, 3, 10)
+//       if (tarefas.cancelado(motor)) { tarefas.cancelou(motor); return }
+//       tarefas.fim(motor, "pronto")
+//   })
+//   // na interface (ON_FRAME): le tudo o que chegou, sem esperar
+//   while (tarefas.proxima()) { ... tarefas.m_tipo, m_motor, m_a, m_b, m_texto ... }
+attach {conduit}
+
+namespace tarefas {
+    // tipos de mensagem (UiMsg)
+    forge LOG: stone = 1;
+    forge PROGRESSO: stone = 2;          // a = feito, b = total
+    forge FIM: stone = 3;
+    forge ERRO: stone = 4;
+    forge CANCELADO: stone = 5;
+    forge IDIOMA_DIFERENTE: stone = 6;   // texto = idioma detectado
+    forge ATUALIZACAO_ACHADA: stone = 7; // texto = json da release
+    forge ATUALIZACAO_STATUS: stone = 8;
+    forge ATUALIZACAO_PROGRESSO: stone = 9;
+    forge ATUALIZACAO_ERRO: stone = 10;
+
+    forge MOTOR_RENPY: stone = 0;
+    forge MOTOR_UNITY: stone = 1;
+    forge MOTOR_GODOT: stone = 2;
+    forge MOTOR_UNREAL: stone = 3;
+    forge MOTOR_GERAL: stone = 9;
+
+    forge _fila: Array<Conduit<obsidian>> = [];
+    forge _trava: Array<Clasp> = [];
+    forge _cancel: Array<stone> = [];      // 1 = pedido de cancelamento, por motor (0..15)
+    forge _rodando: Array<stone> = [];     // 1 = tarefa em andamento, por motor
+
+    // mensagem lida por proxima()
+    forge m_tipo: stone = 0;
+    forge m_motor: stone = 0;
+    forge m_a: stone = 0;
+    forge m_b: stone = 0;
+    forge m_texto: obsidian = "";
+
+    vein preparar() -> void {
+        if (ofs_array_len(_fila) > 0) { return; }
+        ofs_array_push(_fila, conduit.new<obsidian>(8192));
+        ofs_array_push(_trava, clasp.new());
+        forge i = 0;
+        while (i < 16) {
+            ofs_array_push(_cancel, 0);
+            ofs_array_push(_rodando, 0);
+            i++;
+        }
+    }
+
+    // mensagem codificada: tipo, motor, a, b separados por \x1f, depois o texto
+    vein _enviar(tipo: stone, motor: stone, a: stone, b: stone, texto: obsidian) -> void {
+        preparar();
+        forge c = ofs_array_get(_fila, 0);
+        c.send(ofs_stone_to_obsidian(tipo) + "\x1f" + ofs_stone_to_obsidian(motor) + "\x1f" + ofs_stone_to_obsidian(a) + "\x1f" + ofs_stone_to_obsidian(b) + "\x1f" + texto);
+    }
+
+    vein log(motor: stone, texto: obsidian) -> void { _enviar(LOG, motor, 0, 0, texto); }
+    vein progresso(motor: stone, feito: stone, total: stone) -> void { _enviar(PROGRESSO, motor, feito, total, ""); }
+    vein fim(motor: stone, texto: obsidian) -> void { _marcar(motor, 0); _enviar(FIM, motor, 0, 0, texto); }
+    vein erro(motor: stone, texto: obsidian) -> void { _marcar(motor, 0); _enviar(ERRO, motor, 0, 0, texto); }
+    vein cancelou(motor: stone) -> void { _marcar(motor, 0); _enviar(CANCELADO, motor, 0, 0, ""); }
+    vein idioma_diferente(motor: stone, idioma: obsidian) -> void { _enviar(IDIOMA_DIFERENTE, motor, 0, 0, idioma); }
+    vein atualizacao(tipo: stone, a: stone, b: stone, texto: obsidian) -> void { _enviar(tipo, MOTOR_GERAL, a, b, texto); }
+
+    vein _marcar(motor: stone, v: stone) -> void {
+        preparar();
+        forge m = ofs_array_get(_trava, 0);
+        m.lock();
+        ofs_array_set(_rodando, motor & 15, v);
+        m.unlock();
+    }
+
+    // roda o corpo numa plume (thread); o corpo deve terminar com fim/erro/cancelou
+    vein rodar(motor: stone, corpo: vein() -> void) -> void {
+        preparar();
+        forge m = ofs_array_get(_trava, 0);
+        m.lock();
+        ofs_array_set(_cancel, motor & 15, 0);
+        ofs_array_set(_rodando, motor & 15, 1);
+        m.unlock();
+        plume(corpo);
+    }
+
+    vein rodando(motor: stone) -> bool {
+        preparar();
+        return ofs_array_get(_rodando, motor & 15) == 1;
+    }
+
+    vein cancelar(motor: stone) -> void {
+        preparar();
+        forge m = ofs_array_get(_trava, 0);
+        m.lock();
+        ofs_array_set(_cancel, motor & 15, 1);
+        m.unlock();
+    }
+
+    vein cancelado(motor: stone) -> bool {
+        preparar();
+        forge m = ofs_array_get(_trava, 0);
+        m.lock();
+        forge v = ofs_array_get(_cancel, motor & 15);
+        m.unlock();
+        return v == 1;
+    }
+
+    // proxima mensagem (sem esperar); false se a fila esta vazia
+    vein proxima() -> bool {
+        preparar();
+        forge c = ofs_array_get(_fila, 0);
+        forge saida: Array<obsidian> = [];
+        if (!c.try_recv(saida)) { return false; }
+        forge s: obsidian = ofs_array_get(saida, 0);
+        forge campos: Array<stone> = [];
+        forge n = ofs_str_len(s);
+        forge i = 0;
+        forge ini = 0;
+        forge k = 0;
+        while (i < n && k < 4) {
+            if (ofs_str_char_at(s, i) == 31) {
+                ofs_array_push(campos, ofs_obsidian_to_stone(ofs_str_substr(s, ini, i - ini)));
+                ini = i + 1;
+                k++;
+            }
+            i++;
+        }
+        m_tipo = ofs_array_get(campos, 0);
+        m_motor = ofs_array_get(campos, 1);
+        m_a = ofs_array_get(campos, 2);
+        m_b = ofs_array_get(campos, 3);
+        m_texto = ofs_str_substr(s, ini, n - ini);
+        return true;
+    }
+}

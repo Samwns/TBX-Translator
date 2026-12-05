@@ -1,0 +1,57 @@
+// TBX Translator (OFS) - temas de cores do Rust (src/themes.rs), mapeados para a paleta da OAL.
+// Gerado a partir de src/themes.rs: cada tema tem 11 cores, na ordem de CAMPOS.
+// Campos: base, mantle, crust, surface0, surface1, surface2, overlay0, text, accent, accent2, border.
+// aplicar(i) chama oal.set_palette_full (fundo, barra, superficie, superficie alta, texto,
+// secundario, destaque, botao, botao pressionado, borda, selo).
+
+namespace themes {
+    forge CAMPOS: stone = 11;
+    forge IDS: Array<obsidian> = ["catppuccin_mocha", "catppuccin_latte", "nord", "dracula", "gruvbox_dark", "tokyo_night", "solarized_dark", "one_dark", "monokai", "ayu_dark", "rose_pine", "kanagawa", "everforest", "palenight", "midnight_purple", "cyber_neon", "ocean_breeze", "sunset", "mango", "terminal_green"];
+    forge NOMES: Array<obsidian> = ["Catppuccin Mocha", "Catppuccin Latte", "Nord", "Dracula", "Gruvbox Dark", "Tokyo Night", "Solarized Dark", "One Dark", "Monokai", "Ayu Dark", "Rosé Pine", "Kanagawa", "Everforest", "Palenight", "Midnight Purple", "Cyber Neon", "Ocean Breeze", "Sunset", "Mango", "Terminal Green"];
+    forge CORES: Array<stone> = [
+        0x1E1E2E, 0x181825, 0x11111B, 0x313244, 0x45475A, 0x585B70, 0x6C7086, 0xCDD6F4, 0x89B4FA, 0xCBA6F7, 0x45475A,
+        0xEFF1F5, 0xE6E9EF, 0xDCE0E8, 0xCCD0DA, 0xBCC0CC, 0xACB0BE, 0x8C8FA1, 0x4C4F69, 0x1E66F5, 0x8839EF, 0xACB0BE,
+        0x2E3440, 0x272C36, 0x242831, 0x3B4252, 0x434C5E, 0x4C566A, 0x81A1C1, 0xE5E9F0, 0x88C0D0, 0xA3BE8C, 0x434C5E,
+        0x282A36, 0x21222C, 0x181922, 0x44475A, 0x6272A4, 0x7AA2F7, 0x6272A4, 0xF8F8F2, 0xBD93F9, 0x50FA7B, 0x44475A,
+        0x282828, 0x1D2021, 0x1C1C1C, 0x3C3836, 0x504945, 0x665C54, 0xA89984, 0xEBDBB2, 0xFABD2F, 0x8EC07C, 0x504945,
+        0x1A1B26, 0x16161E, 0x101016, 0x24283B, 0x292E42, 0x3B4261, 0x565F89, 0xA9B1D6, 0x7AA2F7, 0xBB9AF7, 0x292E42,
+        0x002B36, 0x073642, 0x00212A, 0x073642, 0x586E75, 0x657B83, 0x839496, 0x93A1A1, 0x268BD2, 0x2AA198, 0x073642,
+        0x282C34, 0x21252B, 0x181A1F, 0x31353D, 0x393E46, 0x424751, 0x5C6370, 0xABB2BF, 0x61AFEF, 0xC678DD, 0x393E46,
+        0x272822, 0x1E1F19, 0x141510, 0x3E3D32, 0x4B493C, 0x75715E, 0x75715E, 0xF8F8F2, 0xF92672, 0x66D9EF, 0x4B493C,
+        0x0D1017, 0x0A0D13, 0x07090E, 0x151C27, 0x1A222F, 0x212B3B, 0x4A628B, 0xC9CAE0, 0xFFB354, 0x39BAE6, 0x1A222F,
+        0x191724, 0x1E1C2B, 0x15131F, 0x403D52, 0x6E6A86, 0x908CAA, 0x6E6A86, 0xE0DEF4, 0xEBBCBA, 0x9CCFD8, 0x403D52,
+        0x16161D, 0x1A1B26, 0x13131A, 0x363649, 0x54546D, 0x6E6E9B, 0x54546D, 0xDCD7BA, 0x7E9CD8, 0x98BB6C, 0x363649,
+        0x2D352D, 0x262C26, 0x1E231E, 0x414A41, 0x5A675A, 0x6D7C6D, 0x9DA99D, 0xD3C6AA, 0x83C092, 0xF9A66D, 0x5A675A,
+        0x292D3E, 0x212535, 0x1A1D2B, 0x3A3F54, 0x4B526B, 0x5F6786, 0x676E95, 0xA6ACCD, 0x82AAFF, 0xC792EA, 0x4B526B,
+        0x120C1C, 0x0E0816, 0x0A0510, 0x281C3C, 0x3C2C58, 0x503C74, 0x785AA0, 0xDCD2F0, 0xB482FF, 0xFF82C8, 0x3C2C58,
+        0x0A0A12, 0x07070E, 0x04040A, 0x141423, 0x1E1E32, 0x2D2D46, 0x505078, 0xDCF0FF, 0x00FFC8, 0xFF3282, 0x00B48C,
+        0x0F2332, 0x0A1A28, 0x06121E, 0x193A54, 0x265273, 0x346C96, 0x5091BE, 0xC8E6F8, 0x50C8DC, 0x78F0B4, 0x265273,
+        0x1E121E, 0x160C16, 0x100810, 0x372032, 0x503048, 0x69405F, 0x966482, 0xF5DCD2, 0xFF7846, 0xFFC850, 0x503048,
+        0x1C160A, 0x141006, 0x0E0A03, 0x3A2E12, 0x54441C, 0x6E5A28, 0xA08246, 0xF8ECC8, 0xFFA81E, 0x78D250, 0x54441C,
+        0x081008, 0x040A04, 0x020602, 0x102410, 0x183818, 0x204C20, 0x3C783C, 0xA0F0A0, 0x00FF3C, 0x00C8B4, 0x183818
+    ];
+
+    vein total() -> stone { return ofs_array_len(IDS); }
+
+    vein id(i: stone) -> obsidian { return ofs_array_get(IDS, i); }
+
+    vein nome(i: stone) -> obsidian { return ofs_array_get(NOMES, i); }
+
+    vein cor(i: stone, campo: stone) -> stone { return ofs_array_get(CORES, i * CAMPOS + campo); }
+
+    // indice do tema pelo id; 0 (Catppuccin Mocha) se nao existe
+    vein indice(id: obsidian) -> stone {
+        forge i = 0;
+        while (i < ofs_array_len(IDS)) {
+            if (ofs_str_eq(ofs_array_get(IDS, i), id)) { return i; }
+            i++;
+        }
+        return 0;
+    }
+
+    // aplica o tema i na OAL (fundo, barra, superficie...); funciona em tempo de execucao
+    vein aplicar(i: stone) -> void {
+        oal.set_palette_full(cor(i, 0), cor(i, 2), cor(i, 1), cor(i, 3), cor(i, 7), cor(i, 6), cor(i, 8), cor(i, 4), cor(i, 5), cor(i, 10), cor(i, 9));
+        oal.window_transparent(true);
+    }
+}
